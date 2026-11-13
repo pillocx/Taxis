@@ -1,0 +1,21 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'mx.cerca'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'app.cerca.pasajero'
+        minSdk 26
+        targetSdk 35
+        versionCode 7
+        versionName '0.7.0'
+        manifestPlaceholders = [mapsKey: System.getenv('MAPS_ANDROID_API_KEY') ?: '']
+    }
+    flavorDimensions 'role'
+    productFlavors {
+        pasajero { dimension 'role'; applicationId 'app.cerca.pasajero'; resValue 'string', 'app_name', 'Cerca Pasajero'; buildConfigField 'String', 'ROLE', '"pasajero"' }
+        conductor { dimension 'role'; applicationId 'app.cerca.conductor'; resValue 'string', 'app_name', 'Cerca Conductor'; buildConfigField 'String', 'ROLE', '"conductor"' }
+    }
+    buildFeatures { buildConfig true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+dependencies { implementation 'com.google.android.gms:play-services-maps:19.2.0' }
