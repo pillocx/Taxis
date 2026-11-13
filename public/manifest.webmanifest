@@ -1,0 +1,24 @@
+{
+  "name": "Cerca · Taxis de aquí",
+  "short_name": "Cerca",
+  "description": "Pide un taxi local con precio fijo y viaje protegido con PIN.",
+  "lang": "es-MX",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#182449",
+  "theme_color": "#182449",
+  "categories": ["travel", "navigation"],
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}

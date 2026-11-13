@@ -1,4 +1,4 @@
-name: Build both Android demos
+name: Android
 on:
   workflow_dispatch:
   push:
@@ -20,5 +20,5 @@ jobs:
       - run: gradle -p android assemblePasajeroDebug assembleConductorDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: Cerca-Android-piloto-sin-clave
+          name: Cerca-Android-debug
           path: android/app/build/outputs/apk/*/debug/*.apk

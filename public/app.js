@@ -1,61 +1,92 @@
-import { googleMap } from "./map.js";
-const $ = (s) => document.querySelector(s),
-  esc = (x) =>
-    String(x ?? "").replace(
-      /[&<>"']/g,
-      (c) =>
-        ({
-          "&": "&amp;",
-          "<": "&lt;",
-          ">": "&gt;",
-          '"': "&quot;",
-          "'": "&#39;",
-        })[c],
-    ),
-  money = (x) =>
-    new Intl.NumberFormat("es-MX", {
-      style: "currency",
-      currency: "MXN",
-    }).format(x || 0);
-let session;
+// Controlador: sesión, sincronización con el servidor, GPS, mapa y eventos.
+import { $, esc, money, toast, ask, alertUser, systemNotice } from "./ui.js";
+import { createMap } from "./map.js";
+import {
+  authView,
+  mainView,
+  navigation,
+  quoteBox,
+  chatMessages,
+} from "./views.js";
+
+const OPEN = ["requested", "accepted", "arrived", "active"];
+const ASSIGNED = ["accepted", "arrived", "active"];
+const MAP_POINT = "Punto marcado en el mapa";
+const pathRole =
+  { "/conductor": "conductor", "/central": "admin", "/pasajero": "pasajero" }[
+    location.pathname
+  ] || null;
+const app = $("#app"),
+  tabs = $("#tabs");
+
+let config = {
+  city: "",
+  center: { lat: 20.12, lng: -98.74 },
+  version: "",
+  search: false,
+};
+let session = null;
 try {
   session = JSON.parse(localStorage.getItem("cerca-session"));
 } catch {}
+const freshDraft = () => ({
+  pickup: null,
+  destination: null,
+  origin: "",
+  destinationName: "",
+  count: 1,
+  reference: "",
+  quote: null,
+  quoteError: null,
+  results: null,
+});
 let state = null,
   tab = "inicio",
-  register = false,
   busy = false,
   polling = false,
+  timer = null,
+  lastKey = "",
+  offset = 0, // reloj del servidor − reloj local
   watch = null,
   latest = null,
-  draft = { pickup: null, destination: null },
+  lastGpsSent = 0,
+  pendingPickup = false,
+  wakeLock = null,
+  draft = freshDraft(),
   pick = "pickup",
-  map = null,
   draw = [],
-  drawing = false,
-  lastFingerprint = "",
-  lastGpsSent = 0;
-const pathRole =
-  location.pathname === "/conductor"
-    ? "conductor"
-    : location.pathname === "/central"
-      ? "admin"
-      : location.pathname === "/pasajero"
-        ? "pasajero"
-        : null;
-function toast(t) {
-  $("#toast").textContent = t;
-  $("#toast").style.display = "block";
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => ($("#toast").style.display = "none"), 5000);
-}
-async function api(path, data, anon = false, key) {
-  const c = new AbortController(),
-    timer = setTimeout(() => c.abort(), 12000);
+  quoteSeq = 0;
+const ui = {
+  auth: {
+    mode: "login",
+    role: pathRole === "conductor" ? "conductor" : "pasajero",
+    values: {},
+  },
+  stars: 5,
+  zoneShape: "circle",
+};
+const context = () => ({
+  state,
+  config,
+  draft,
+  ui,
+  latest,
+  pick,
+  draw,
+  tab,
+  pathRole,
+  canNotify: "Notification" in window && Notification.permission === "default",
+});
+
+/* ───────── Servidor ───────── */
+
+async function api(path, data, { anon = false, key } = {}) {
+  const control = new AbortController(),
+    timeout = setTimeout(() => control.abort(), 15000);
   try {
     const r = await fetch("/api/" + path, {
       method: data ? "POST" : "GET",
-      signal: c.signal,
+      signal: control.signal,
       headers: {
         ...(data ? { "Content-Type": "application/json" } : {}),
         ...(!anon && session
@@ -65,384 +96,986 @@ async function api(path, data, anon = false, key) {
       },
       body: data ? JSON.stringify(data) : undefined,
     });
-    const value = await r.json();
+    const value = await r.json().catch(() => ({}));
     if (!r.ok) {
-      if (r.status === 401 && !anon) {
-        session = null;
-        localStorage.removeItem("cerca-session");
-        render();
-      }
-      throw Error(value.error);
+      if (r.status === 401 && !anon) signOut();
+      throw Error(value.error || "No pudimos completar la operación");
     }
     return value;
+  } catch (e) {
+    if (e.name === "AbortError" || e instanceof TypeError)
+      throw Error("Sin conexión. Revisa tu Internet e intenta de nuevo.");
+    throw e;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(timeout);
   }
 }
+
 async function command(action, data = {}) {
   if (busy) return;
   busy = true;
+  document.body.classList.add("busy");
   try {
     const result = await api(
       "command",
       {
         action,
         data: {
-          ...data,
           ...(state?.trip && !data.tripId ? { tripId: state.trip.id } : {}),
+          ...data,
         },
       },
-      false,
-      crypto.randomUUID(),
+      { key: crypto.randomUUID() },
     );
-    state = result.state;
-    lastFingerprint = "";
-    render();
-    toast("Guardado en el servidor");
+    if (result.state) apply(result.state, true);
     return result;
   } catch (e) {
     toast(e.message);
   } finally {
     busy = false;
+    document.body.classList.remove("busy");
+    schedule();
   }
 }
+
+function connection(ok) {
+  const node = $("#connection");
+  node.className = ok ? "ok" : "off";
+  node.textContent = ok ? "En línea" : "Sin conexión";
+}
+
 async function refresh() {
   if (!session || polling || busy) return;
   polling = true;
   try {
     const next = await api("state");
-    state = next;
-    $("#connection").textContent = "● Conectado";
-    const fingerprint = JSON.stringify({
-      ...next,
-      location: null,
-      trip: next.trip
-        ? {
-            ...next.trip,
-            driverLocation: null,
-            track: null,
-            seconds: null,
-            meters: null,
-          }
-        : null,
-    });
-    if (fingerprint !== lastFingerprint) {
-      lastFingerprint = fingerprint;
-      if (!document.activeElement?.closest("form")) render();
+    if (session) {
+      apply(next);
+      connection(true);
     }
-    updateTelemetry();
-  } catch (e) {
-    $("#connection").textContent = "Sin conexión";
-    toast(e.message);
+  } catch {
+    if (session) connection(false);
   } finally {
     polling = false;
   }
 }
-const labels = {
-  requested: "Buscando conductor",
-  accepted: "Conductor en camino",
-  arrived: "Tu taxi llegó",
-  active: "En viaje",
-  completed: "Viaje finalizado",
-  cancelled: "Cancelado",
-};
-function auth() {
-  return `<div class="stack"><div class="hero"><span class="eyebrow">Pachuca, de cerca</span><h1>Tu ciudad.<br>Tu gente.<br><em>Tu taxi.</em></h1><p>Viajes locales con identidad y puntos de encuentro claros.</p></div><section class="card"><h2>${register ? "Vamos a conocernos" : "Qué gusto verte"}</h2><form id="auth">${register ? `<label>Nombre<input name="name" minlength="2" maxlength="60" required autocomplete="name"></label>${pathRole ? `<input type="hidden" name="role" value="${pathRole}">` : '<label>Soy<select name="role"><option value="pasajero">Pasajero</option><option value="conductor">Conductor</option></select></label>'}<label>Placas · solo conductor<input name="plate" maxlength="15" placeholder="HID-123"></label><label>Vehículo · solo conductor<input name="vehicle" maxlength="100" placeholder="Modelo, color y año"></label>` : ""}<label>Correo<input type="email" name="email" required autocomplete="username"></label><label>Contraseña<input name="password" type="password" minlength="10" maxlength="128" required autocomplete="${register ? "new-password" : "current-password"}"></label><button class="primary full">${register ? "Crear cuenta" : "Entrar"}</button><p class="form-error" id="auth-error" role="alert"></p></form>${pathRole !== "admin" ? `<button class="auth-toggle full" data-ui="auth-toggle">${register ? "Ya tengo cuenta" : "Quiero registrarme"}</button>` : ""}<small>Demostración piloto. Conductores sujetos a aprobación de la central; no equivale a validación oficial del tarjetón.</small></section></div>`;
+
+const isActive = () =>
+  !!state &&
+  ((state.trip && OPEN.includes(state.trip.status)) ||
+    (state.user.role === "conductor" && state.user.online));
+
+function schedule() {
+  clearTimeout(timer);
+  if (!session) return;
+  const active = isActive(),
+    delay = !state
+      ? 1500
+      : active
+        ? 2000
+        : state.user.role === "admin"
+          ? 4000
+          : 8000;
+  timer = setTimeout(
+    async () => {
+      // En segundo plano solo se consulta si hay algo en curso.
+      if (!document.hidden || active) await refresh();
+      schedule();
+    },
+    document.hidden ? Math.max(delay, 5000) : delay,
+  );
 }
-function navigation() {
-  const items = [
-    ["inicio", "⌂ Inicio"],
-    ["mapa", "⌖ Mapa"],
-    ["seguridad", "◇ Seguridad"],
-    ["actividad", "◷ Actividad"],
-    ["cuenta", "☰ Cuenta"],
-  ];
-  $("#tabs").innerHTML = items
-    .map(
-      ([id, label]) =>
-        `<button data-tab="${id}" class="${tab === id ? "active" : ""}">${label}</button>`,
-    )
-    .join("");
+
+/** Incorpora un estado nuevo del servidor y actualiza la pantalla. */
+function apply(next, force = false) {
+  const prev = state;
+  state = next;
+  offset = next.now - Date.now();
+  const role = next.user.role,
+    want = "/" + (role === "admin" ? "central" : role);
+  if (location.pathname !== want) history.replaceState(null, "", want);
+  announce(prev, next);
+  const key = JSON.stringify({
+    ...next,
+    now: 0,
+    location: null,
+    trip: next.trip && {
+      ...next.trip,
+      driverLocation: null,
+      track: null,
+      seconds: 0,
+      meters: 0,
+    },
+    drivers: next.drivers?.map((d) => ({ ...d, location: !!d.location })),
+    trips: next.trips?.map((t) => ({ ...t, driverLocation: null, seconds: 0 })),
+  });
+  const critical =
+      !prev ||
+      prev.trip?.id !== next.trip?.id ||
+      prev.trip?.status !== next.trip?.status ||
+      prev.user.approved !== next.user.approved,
+    focused = document.activeElement,
+    typing =
+      app.contains(focused) && focused.matches("input,textarea,select");
+  if (force || critical || (key !== lastKey && !typing)) {
+    lastKey = key;
+    render();
+  } else {
+    // No se interrumpe a quien escribe; el chat y el mapa sí se actualizan.
+    const chat = $("#chat");
+    if (
+      chat &&
+      next.trip &&
+      prev?.trip?.messages?.length !== next.trip.messages?.length
+    ) {
+      chat.innerHTML = chatMessages(context(), next.trip);
+      chat.scrollTop = chat.scrollHeight;
+    }
+    syncMap();
+  }
+  window.cercaMapData = {
+    trip: next.trip,
+    location: latest || next.location,
+    zones: next.zones,
+  };
+  autoGps();
+  wake();
 }
-function tripCard(t) {
-  const u = state.user,
-    isP = u.role === "pasajero",
-    isD = u.role === "conductor",
-    open = ["accepted", "arrived", "active"].includes(t.status);
-  return `<section class="card"><div class="topline"><span class="badge">${labels[t.status]}</span><small>${esc(t.id.slice(0, 8))}</small></div><div class="tripline"><p>● ${esc(t.origin)}</p><p>◆ ${esc(t.destinationName)}</p></div><div class="row"><div><small>Estimado · efectivo</small><div class="metric">${money(t.estimate)}</div></div><div><small>GPS / duración</small><div data-metrics>${(t.meters / 1000).toFixed(2)} km · ${Math.floor((t.seconds || 0) / 60)} min</div></div></div><p class="muted">${esc(t.fareSource)}</p>${t.driver ? `<div class="list-item"><strong>${esc(t.driver.name)}</strong><p>${esc(t.driver.vehicle)} · ${esc(t.driver.plate)}</p><span class="badge">Cuenta aprobada por central · documento oficial pendiente</span></div>` : ""}${isD ? `<p>Pasajero: ${esc(t.passenger.name || "Identidad disponible al aceptar")} · ${t.passenger.count} persona(s)</p>${t.passenger.reference ? `<p>Referencia: ${esc(t.passenger.reference)}</p>` : ""}` : ""}
-${isP && open ? `<div class="card"><small>COMPÁRTELO SOLO CON TU CONDUCTOR</small><div class="pin">${esc(t.pin)}</div></div>` : ""}
-<div class="tools">${isD && t.status === "requested" ? '<button data-action="reject">No aceptar</button><button class="primary" data-action="accept">Aceptar viaje</button>' : ""}${isD && t.status === "accepted" ? '<button class="primary" data-action="arrive">Ya llegué</button>' : ""}${isD && t.status === "arrived" ? '<form id="pin"><label>PIN del pasajero<input name="pin" pattern="[0-9]{4}" inputmode="numeric" maxlength="4" required></label><button class="primary full">Validar e iniciar</button></form>' : ""}${isD && t.status === "active" ? '<button class="primary" data-confirm="finish">Finalizar viaje</button>' : ""}${isD && ["accepted", "arrived"].includes(t.status) ? '<button data-confirm="withdraw">Liberar asignación · sin cargo</button>' : ""}${isP && ["requested", "accepted", "arrived"].includes(t.status) ? '<button class="danger" data-confirm="cancel">Cancelar · $45 de banderazo</button>' : ""}${open ? '<button data-tab="mapa">Ver mapa</button>' : ""}</div>
-${open ? `<div class="tools"><a class="button" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=${(t.status === "active" ? t.destination : t.pickup).lat},${(t.status === "active" ? t.destination : t.pickup).lng}&travelmode=driving">Navegar en Google Maps ↗</a><button class="danger" data-confirm="sos">SOS</button></div><h3>Mensajes del viaje</h3>${t.messages.map((m) => `<div class="message"><small>${esc(m.sender)}</small><br>${esc(m.text)}</div>`).join("") || "<p>Aquí puedes coordinar el encuentro.</p>"}<form id="message" class="row"><input name="text" maxlength="500" required placeholder="Escribe un mensaje"><button>Enviar</button></form>` : ""}
-${isP && t.status === "completed" && !t.rating ? `<form id="rating" data-trip-id="${t.id}"><h3>¿Cómo estaba la unidad?</h3><label>Calificación<select name="stars"><option value="5">★★★★★ Excelente</option><option value="4">★★★★ Bien</option><option value="3">★★★ Regular</option><option value="2">★★ Malo</option><option value="1">★ Muy malo</option></select></label><label>Comentario<textarea name="comment" maxlength="240"></textarea></label><button class="primary full">Calificar unidad</button></form>` : ""}${t.rating ? `<p class="stars">${"★".repeat(t.rating.stars)}</p><p>${esc(t.rating.comment)}</p>` : ""}${isD && t.status === "completed" ? `<form id="cash" data-trip-id="${t.id}"><label>Efectivo recibido<input name="amount" type="number" min="${t.estimate}" step=".01" required></label><button class="full">Registrar efectivo</button></form>${t.cash ? `<p>Cambio: ${money(t.cash.change)}</p>` : ""}` : ""}${t.status === "cancelled" ? `<p>Cancelación registrada: ${money(t.cancellation)}. No se procesó un cobro.</p>` : ""}</section>`;
+
+function say(title, body = "", strong = false) {
+  toast(body ? `${title} · ${body}` : title);
+  alertUser(strong);
+  systemNotice(title, body);
 }
-function requestForm() {
-  const p = draft.pickup,
-    d = draft.destination;
-  return `<section class="card"><span class="eyebrow">Sin prisas, sin sorpresas</span><h2>Planea tu viaje</h2><div class="tools"><button data-pick="pickup">${p ? "✓" : "+"} Recogida</button><button data-pick="destination">${d ? "✓" : "+"} Destino</button></div><p class="muted">Márcalos en el mapa o captura las coordenadas. GPS disponible para la recogida.</p><form id="request"><label>Nombre de la recogida<input name="origin" required placeholder="Ej. Plaza Juárez"></label><div class="row"><label>Latitud recogida<input name="plat" type="number" step="any" min="-90" max="90" value="${p?.lat ?? ""}" required></label><label>Longitud<input name="plng" type="number" step="any" min="-180" max="180" value="${p?.lng ?? ""}" required></label></div><button type="button" data-ui="gps-pickup">Usar mi GPS</button><label>Nombre del destino<input name="destinationName" required placeholder="Ej. Central de Autobuses"></label><div class="row"><label>Latitud destino<input name="dlat" type="number" step="any" min="-90" max="90" value="${d?.lat ?? ""}" required></label><label>Longitud<input name="dlng" type="number" step="any" min="-180" max="180" value="${d?.lng ?? ""}" required></label></div><label>Personas<select name="count"><option>1</option><option>2</option><option>3</option><option>4</option></select></label><label>Referencia<textarea name="reference" placeholder="Puerta, color de ropa, punto de encuentro" maxlength="240"></textarea></label><p class="notice">Referencia aportada: $45 por primeros 4 km y $4/km adicional. Esta reconstrucción estima con distancia recta; no reproduce la matriz oficial completa ni aplica recargo nocturno. Confirmar vigencia antes del piloto.</p><button class="primary full">Solicitar taxi</button></form></section>`;
+
+/** Avisa de los cambios que el usuario no provocó. */
+function announce(prev, next) {
+  if (!prev) return;
+  const a = prev.trip,
+    b = next.trip,
+    role = next.user.role,
+    same = a && b && a.id === b.id,
+    gone = (list) =>
+      a && list.includes(a.status) && (!b || b.id !== a.id)
+        ? next.history.find((h) => h.id === a.id)
+        : null;
+  if (role === "pasajero") {
+    if (same && a.status !== b.status) {
+      if (b.status === "accepted")
+        say("Tu conductor va en camino", `${b.driver.name} · ${b.driver.plate}`);
+      if (b.status === "arrived")
+        say("Tu taxi llegó", "Dale tu PIN al conductor al subir", true);
+      if (b.status === "requested")
+        say("Buscando otro conductor", "El anterior no pudo tomar el viaje");
+    }
+    const ended = gone(OPEN);
+    if (ended?.status === "cancelled" && ended.cancellation?.by !== "pasajero")
+      say("Viaje cancelado", ended.cancellation?.reason, true);
+  }
+  if (role === "conductor") {
+    if (b?.status === "requested" && a?.id !== b.id)
+      say("Nuevo viaje disponible", `${b.origin} · ${money(b.estimate)}`, true);
+    const ended = gone(ASSIGNED);
+    if (ended?.status === "cancelled" && ended.cancellation?.by !== "conductor")
+      say("El viaje fue cancelado", ended.cancellation?.reason, true);
+    if (!prev.user.approved && next.user.approved)
+      say("Tu cuenta fue aprobada", "Ya puedes conectarte y recibir viajes");
+  }
+  if (same && b.messages?.length > (a.messages?.length || 0)) {
+    const last = b.messages[b.messages.length - 1];
+    if (last.sender !== role) say("Nuevo mensaje", last.text);
+  }
+  if (role === "admin") {
+    const pending = (s) =>
+      s.events.filter((e) => e.kind === "SOS" && !e.resolved).length;
+    if (pending(next) > pending(prev))
+      say("Alerta SOS", next.events[0]?.ownerName || "", true);
+  }
 }
-function home() {
-  const u = state.user,
-    t = state.trip;
-  return `<div class="hero"><span class="eyebrow">${u.role === "conductor" ? "Tu jornada, de cerca" : "Pachuca · movilidad local"}</span><h1>${u.role === "conductor" ? "Cada viaje<br><em>cuenta.</em>" : "Un taxi de aquí.<br><em>Para llegar a donde vas.</em>"}</h1><p>Hola, ${esc(u.name.split(" ")[0])}. ${u.role === "conductor" ? "Conecta con pasajeros de tu ciudad." : "Viaja con puntos claros y un PIN de seguridad."}</p></div><div class="grid"><div>${u.role === "conductor" ? `<section class="card"><span class="badge">${u.approved ? "Aprobado por central" : "Pendiente de aprobación"}</span><h2>${u.online ? "Listo para recibir viajes" : "Comienza tu jornada"}</h2><p>Activa ubicación y disponibilidad. Ofertas con GPS reciente; rechazar no cobra al pasajero.</p><div class="tools"><button data-ui="gps">Activar GPS</button><button class="primary" data-action="online" ${!u.approved ? "disabled" : ""}>${u.online ? "Desconectarme" : "Ponerme disponible"}</button></div><small data-gps-label>${latest ? "GPS recibido" : "GPS pendiente"}</small></section>` : !t || ["completed", "cancelled"].includes(t.status) ? requestForm() : ""}${t ? tripCard(t) : ""}</div><div><section class="card"><span class="eyebrow">Seguridad local</span><h2>Conoce con quién viajas.</h2><p>Revisa las placas, el vehículo y la identidad de la cuenta. Inicia el viaje con PIN.</p><button data-tab="seguridad">Ver herramientas de seguridad →</button></section><section class="card"><h3>Tu actividad</h3><div class="metric">${state.history.length}</div><p>Viajes guardados en tu cuenta</p><button data-tab="actividad">Ver historial</button></section></div></div>`;
+
+/* ───────── Pantalla ───────── */
+
+function keepForms() {
+  const kept = new Map();
+  for (const f of app.querySelectorAll("form[id]"))
+    if (f.id !== "auth")
+      for (const el of f.elements)
+        if (el.name && !el.dataset.draft)
+          kept.set(f.id + "/" + el.name, {
+            value: el.value,
+            checked: el.checked,
+          });
+  const focused = document.activeElement;
+  return {
+    kept,
+    focus:
+      app.contains(focused) && focused.name
+        ? {
+            selector:
+              (focused.form?.id
+                ? "#" + focused.form.id
+                : focused.form?.dataset.search
+                  ? `[data-search=${focused.form.dataset.search}]`
+                  : "") + ` [name=${focused.name}]`,
+            start: focused.selectionStart,
+          }
+        : null,
+    trip: state?.trip?.id,
+  };
 }
-function central() {
-  return `<div class="hero"><span class="eyebrow">Central Cerca</span><h1>Tu operación.<br><em>A la vista.</em></h1><p>${state.drivers.length} conductores · ${state.trips.length} viajes abiertos</p></div><div class="grid"><section class="card"><h2>Conductores</h2>${state.drivers.map((u) => `<div class="list-item"><strong>${esc(u.name)}</strong><p>${esc(u.plate)} · ${esc(u.vehicle)}</p><button data-approve="${u.id}" data-value="${!u.approved}">${u.approved ? "Suspender" : "Aprobar cuenta"}</button></div>`).join("") || "<p>Aún no hay registros.</p>"}</section><section class="card"><h2>Viajes abiertos</h2>${state.trips.map((t) => `<div class="list-item"><span class="badge">${labels[t.status]}</span><p>${esc(t.origin)} → ${esc(t.destinationName)}</p><small>${esc(t.passenger.name)} · ${esc(t.driver?.name || "Buscando conductor")}</small></div>`).join("") || "<p>Sin viajes abiertos.</p>"}</section></div>`;
+
+function restoreForms(saved, tripBefore) {
+  if (saved.trip === tripBefore)
+    for (const f of app.querySelectorAll("form[id]"))
+      for (const el of f.elements) {
+        const old = saved.kept.get(f.id + "/" + el.name);
+        if (!old) continue;
+        if (el.type === "checkbox") el.checked = old.checked;
+        else el.value = old.value;
+      }
+  if (saved.focus) {
+    const el = $(saved.focus.selector, app);
+    if (el) {
+      el.focus({ preventScroll: true });
+      try {
+        el.setSelectionRange(saved.focus.start, saved.focus.start);
+      } catch {}
+    }
+  }
 }
-function zoneForm() {
-  return `<section class="card"><h2>Cercos de operación</h2><p>Cobertura permite recogidas; una zona restringida las bloquea si habilitas la regla. No cancela viajes activos.</p>${state.zones.map((z) => `<div class="list-item"><strong>${esc(z.name)}</strong><p>${z.purpose === "coverage" ? "Cobertura" : "Restricción"} · ${z.shape === "circle" ? z.radius + " m" : z.vertices.length + " vértices"}</p><button data-zone-delete="${z.id}">Eliminar</button></div>`).join("")}<form id="zone"><label>Nombre<input name="name" required maxlength="80"></label><label>Uso<select name="purpose"><option value="coverage">Cobertura</option><option value="restricted">Restricción</option></select></label><label>Forma<select name="shape"><option value="circle">Círculo</option><option value="polygon">Polígono dibujado</option></select></label><div class="row"><label>Latitud<input name="lat" type="number" step="any" value="${latest?.lat ?? 20.12}"></label><label>Longitud<input name="lng" type="number" step="any" value="${latest?.lng ?? -98.74}"></label></div><label>Radio (metros)<input name="radius" type="number" min="100" max="50000" value="3000"></label><p>${draw.length} puntos dibujados</p><button type="button" data-ui="draw">Dibujar polígono en mapa</button><button class="primary full">Guardar cerco</button></form><form id="policy"><h3>Reglas GPS</h3><label><input name="enforcePickup" type="checkbox" ${state.policy.enforcePickup ? "checked" : ""}> Bloquear recogidas fuera de cobertura</label><label>Confirmar cambio después de (segundos)<input name="graceSeconds" type="number" min="10" max="120" value="${state.policy.graceSeconds}"></label><label>Precisión máxima (m)<input name="maxAccuracy" type="number" min="5" max="100" value="${state.policy.maxAccuracy}"></label><label>Margen del borde (m)<input name="margin" type="number" min="5" max="100" value="${state.policy.margin}"></label><button class="primary full">Guardar reglas</button></form></section>`;
-}
-function security() {
-  return `<section class="card"><span class="eyebrow">Viaja acompañado</span><h1>Seguridad<br>de cerca.</h1><p>El SOS queda registrado en el servidor para una central atendida. No contacta al C5 ni al 911.</p><div class="tools"><a class="button danger" href="tel:911">Llamar al 911</a>${state.trip ? '<button class="danger" data-confirm="sos">Enviar SOS a central</button>' : ""}</div><p>Las cuentas aprobadas no equivalen a validación oficial de INE o tarjetón. Compara placas y vehículo antes de subir.</p></section>${state.user.role === "admin" ? zoneForm() : `<section class="card"><h2>Cobertura configurada</h2>${state.zones.map((z) => `<p>${esc(z.name)} · ${z.purpose === "coverage" ? "Cobertura" : "Restricción"}</p>`).join("") || "<p>La central aún no ha definido cercos.</p>"}</section>`}<section class="card"><h2>Incidencias</h2>${state.events.map((e) => `<div class="list-item"><span class="badge">${esc(e.kind)}</span><p>${esc(e.payload.zone || e.payload.tripId || "Incidencia")}</p><small>${new Date(e.created).toLocaleString("es-MX")} · ${e.resolved ? "Atendida" : "Pendiente"}</small>${state.user.role === "admin" && !e.resolved ? `<button data-resolve="${e.id}">Marcar atendida</button>` : ""}</div>`).join("") || "<p>Sin incidencias registradas.</p>"}</section>`;
-}
+
+let renderedTrip;
 function render() {
+  document.body.dataset.role = session && state ? state.user.role : "guest";
   if (!session) {
-    $("#app").innerHTML = auth();
-    $("#tabs").innerHTML = "";
+    tabs.hidden = true;
+    app.innerHTML = authView(context());
     return;
   }
   if (!state) {
-    $("#app").innerHTML =
-      '<section class="card"><h2>Conectando con Cerca…</h2></section>';
+    tabs.hidden = true;
+    app.innerHTML =
+      '<div class="loading"><div class="pulse"></div><p>Conectando…</p></div>';
     return;
   }
-  navigation();
-  let content = "";
-  if (tab === "inicio")
-    content = state.user.role === "admin" ? central() : home();
-  if (tab === "seguridad") content = security();
-  if (tab === "actividad")
-    content = `<h1>Tus viajes.</h1>${state.history.map(tripCard).join("") || '<section class="card"><p>Todavía no tienes viajes terminados.</p></section>'}`;
-  if (tab === "cuenta")
-    content = `<section class="card"><div class="circle">${esc(state.user.name[0])}</div><h1>${esc(state.user.name)}</h1><p>${esc(state.user.email)} · ${esc(state.user.role)}</p><button data-ui="logout">Cerrar sesión</button><h3>Esta es una demo conectada</h3><p>Sin cobros bancarios ni validación oficial de documentos. GPS y sincronización con app abierta. No hay seguimiento en segundo plano ni entrega garantizada de SOS sin Internet.</p><p>El escudo oficial no se incluyó porque el archivo original no se recuperó. Usa una identidad propia hasta contar con permiso para representar al servicio.</p></section>`;
-  if (tab === "mapa")
-    content = `<div class="topline"><div><span class="eyebrow">Tu ciudad, en tiempo real</span><h2>Ubícate de cerca.</h2></div><button data-ui="gps">Mi GPS</button></div><div class="map" id="map"></div><div class="tools">${state.user.role === "pasajero" ? '<button data-pick="pickup">Marcar recogida</button><button data-pick="destination">Marcar destino</button><button data-tab="inicio">Volver a solicitar</button>' : ""}${drawing ? '<button data-ui="finish-draw">Terminar polígono</button>' : ""}</div><p data-gps-label class="muted">${latest ? "Ubicación recibida" : "Activa GPS para ubicarte. No hay posición confirmada."}</p><p class="notice">${drawing ? "Toca el mapa para agregar vértices." : state.user.role === "pasajero" ? "Toca el mapa para seleccionar " + (pick === "pickup" ? "recogida" : "destino") + "." : "La ruta guiada se abre en Google Maps externo."} La capa de tráfico no calcula un ETA. El mapa necesita Internet y clave autorizada.</p>`;
-  $("#app").innerHTML = content;
-  if (tab === "mapa") loadMap();
-  updateTelemetry();
+  if (!tabExists()) tab = "inicio";
+  const saved = keepForms();
+  tabs.hidden = false;
+  tabs.innerHTML = navigation(context());
+  app.innerHTML = mainView(context());
+  restoreForms(saved, renderedTrip);
+  renderedTrip = state.trip?.id;
+  mountMap();
+  live();
+  const chat = $("#chat");
+  if (chat) chat.scrollTop = chat.scrollHeight;
 }
-async function loadMap() {
+const tabExists = () =>
+  ["inicio", "actividad", "seguridad", "cuenta", "flota", "ajustes", "alertas"]
+    .filter((t) =>
+      state.user.role === "admin"
+        ? !["actividad", "seguridad"].includes(t)
+        : !["flota", "ajustes", "alertas"].includes(t),
+    )
+    .includes(tab);
+
+/** Contadores y etiquetas que cambian cada segundo sin redibujar. */
+function live() {
+  const now = Date.now() + offset;
+  for (const n of document.querySelectorAll("[data-until]")) {
+    const left = Math.max(
+      0,
+      Math.ceil((Number(n.dataset.until) - now) / 1000),
+    );
+    n.textContent =
+      n.dataset.format === "s"
+        ? left + " s"
+        : left > 0
+          ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`
+          : (n.dataset.done ?? "0:00");
+  }
+  for (const n of document.querySelectorAll("[data-since]"))
+    n.textContent =
+      Math.max(0, Math.floor((now - Number(n.dataset.since)) / 60000)) + " min";
+  const gps = $("[data-gps-label]");
+  if (gps && state?.user.online)
+    gps.textContent = !latest
+      ? "Esperando señal de GPS…"
+      : latest.accuracy > 100
+        ? `Señal de GPS débil (±${Math.round(latest.accuracy)} m)`
+        : "GPS activo";
+}
+
+/* ───────── Mapa ───────── */
+
+const host = Object.assign(document.createElement("div"), { id: "map-host" });
+let map = null,
+  mapLoading = null,
+  fitKey = "";
+
+function mountMap() {
+  const slot = $("[data-map-slot]");
+  if (!slot) return;
+  slot.prepend(host);
+  if (map) {
+    map.resize();
+    syncMap();
+  } else
+    mapLoading ??= createMap(host, config, onMapClick)
+      .then((m) => {
+        map = m;
+        map.resize();
+        syncMap();
+      })
+      .catch((e) => {
+        mapLoading = null;
+        host.innerHTML = `<p class="map-error">${esc(e.message)}</p>`;
+      });
+}
+
+function syncMap() {
+  if (!map || !state || !host.isConnected) return;
+  const role = state.user.role,
+    t = state.trip,
+    markers = [],
+    zones = state.zones.filter((z) => z.enabled);
+  let track = [],
+    fit = [],
+    key;
+  if (latest) markers.push({ id: "me", ...latest, kind: "me", label: "" });
+  if (role === "admin" && tab === "ajustes") {
+    draw.forEach((p, i) =>
+      markers.push({
+        id: "v" + i,
+        ...p,
+        kind: "vertex",
+        label: ui.zoneShape === "circle" ? "" : i + 1,
+      }),
+    );
+    key = "ajustes";
+  } else if (role === "admin") {
+    for (const d of state.drivers)
+      if (d.location && d.online)
+        markers.push({
+          id: "d" + d.id,
+          lat: d.location.lat,
+          lng: d.location.lng,
+          kind: "driver",
+          label: "",
+          title: `${d.name} · ${d.plate}`,
+        });
+    for (const trip of state.trips)
+      markers.push({
+        id: "p" + trip.id,
+        ...trip.pickup,
+        kind: "pickup",
+        label: "",
+        title: `${trip.origin} → ${trip.destinationName}`,
+      });
+    fit = markers;
+    key = "admin" + (markers.length > 0);
+  } else {
+    const pickup = t ? t.pickup : draft.pickup,
+      destination = t ? t.destination : draft.destination,
+      car = role === "pasajero" ? t?.driverLocation : null;
+    if (pickup) markers.push({ id: "pickup", ...pickup, kind: "pickup", label: "A" });
+    if (destination)
+      markers.push({ id: "destination", ...destination, kind: "destination", label: "B" });
+    if (car) markers.push({ id: "driver", ...car, kind: "driver", label: "" });
+    if (t?.status === "active") track = t.track || [];
+    const self = car || latest;
+    fit =
+      t?.status === "active"
+        ? [self, destination]
+        : t && t.status !== "requested"
+          ? [self, pickup]
+          : [pickup, destination];
+    if (!fit.some(Boolean)) fit = [latest];
+    key = t
+      ? t.id + t.status + !!self
+      : `draft|${pickup?.lat},${pickup?.lng}|${destination?.lat},${destination?.lng}|${!!latest}`;
+  }
+  map.update({ markers, zones, track });
+  if (key !== fitKey) {
+    fitKey = key;
+    map.fit(fit);
+  }
+}
+
+function onMapClick(p) {
+  if (!state) return;
+  if (state.user.role === "admin") {
+    if (tab !== "ajustes") return;
+    if (ui.zoneShape === "circle") draw = [p];
+    else if (draw.length < 80) draw.push(p);
+    syncMap();
+    const hint = $("#draw-hint");
+    if (hint)
+      hint.textContent =
+        ui.zoneShape === "circle"
+          ? "Centro marcado en el mapa."
+          : `${draw.length} puntos marcados. Toca el mapa para agregar vértices (mínimo 3).`;
+  } else if (state.user.role === "pasajero" && !state.trip && tab === "inicio")
+    setPoint(pick, p, null);
+}
+
+/* ───────── Solicitud del pasajero ───────── */
+
+function setPoint(kind, p, name) {
+  const key = kind === "pickup" ? "origin" : "destinationName",
+    point = { lat: p.lat, lng: p.lng };
+  draft[kind] = point;
+  draft[key] = name || MAP_POINT;
+  draft.results = null;
+  draft.quote = draft.quoteError = null;
+  if (kind === "pickup" && !draft.destination) pick = "destination";
+  render();
+  requote();
+  if (!name && config.search)
+    api(`reverse?lat=${p.lat}&lng=${p.lng}`)
+      .then(({ place }) => {
+        if (!place || draft[kind] !== point || draft[key] !== MAP_POINT) return;
+        draft[key] = place.name;
+        const input = $(`[data-search=${kind}] input`);
+        if (input && document.activeElement !== input) input.value = place.name;
+      })
+      .catch(() => {});
+}
+
+async function requote() {
+  if (!draft.pickup || !draft.destination) return;
+  const seq = ++quoteSeq;
   try {
-    map = await googleMap($("#map"), {
-      location: latest || state.location,
-      pickup: state.trip?.pickup || draft.pickup,
-      destination: state.trip?.destination || draft.destination,
-      zones: state.zones,
-      driver: state.trip?.driverLocation,
-      track: state.trip?.track,
-      onPick: (p) => {
-        if (drawing) {
-          draw.push(p);
-          new google.maps.Marker({
-            position: p,
-            map,
-            label: String(draw.length),
-          });
-          toast(draw.length + " vértices");
-        } else if (state.user.role === "pasajero") {
-          draft[pick] = p;
-          toast((pick === "pickup" ? "Recogida" : "Destino") + " marcado");
-          new google.maps.Marker({ position: p, map, title: pick });
-        }
-      },
+    const r = await api("command", {
+      action: "quote",
+      data: { pickup: draft.pickup, destination: draft.destination },
     });
+    if (seq !== quoteSeq) return;
+    draft.quote = r.quote;
+    draft.quoteError = null;
   } catch (e) {
+    if (seq !== quoteSeq) return;
+    draft.quote = null;
+    draft.quoteError = e.message;
+  }
+  const box = $("#quote"),
+    button = $("#request-button");
+  if (box) box.innerHTML = quoteBox(context());
+  if (button) button.disabled = !draft.quote;
+}
+
+async function search(kind, q) {
+  if (!config.search)
+    return toast("Toca el mapa para marcar el punto");
+  if (q.trim().length < 3) return toast("Escribe al menos 3 letras");
+  draft.results = { field: kind, loading: true, items: [] };
+  render();
+  try {
+    const { results } = await api("places?q=" + encodeURIComponent(q));
+    draft.results = { field: kind, items: results };
+  } catch (e) {
+    draft.results = null;
     toast(e.message);
   }
+  render();
 }
-function gps() {
-  if (watch !== null) {
-    toast("GPS ya activo");
+
+/* ───────── Ubicación ───────── */
+
+function shouldShare() {
+  if (!state) return false;
+  const t = state.trip;
+  if (state.user.role === "conductor")
+    return state.user.online || (!!t && t.status !== "completed");
+  return state.user.role === "pasajero" && !!t && OPEN.includes(t.status);
+}
+
+async function sendLocation() {
+  if (!latest || !shouldShare() || Date.now() - lastGpsSent < 4000) return;
+  lastGpsSent = Date.now();
+  try {
+    await api("command", { action: "location", data: latest });
+  } catch {}
+}
+
+function startGps(quiet = false) {
+  if (watch !== null) return;
+  if (!navigator.geolocation) {
+    if (!quiet) toast("Este dispositivo no ofrece ubicación");
     return;
   }
-  if (!navigator.geolocation) return toast("GPS no disponible");
   watch = navigator.geolocation.watchPosition(
-    async (p) => {
+    (p) => {
       latest = {
         lat: p.coords.latitude,
         lng: p.coords.longitude,
         accuracy: p.coords.accuracy,
       };
-      updateTelemetry();
-      if (Date.now() - lastGpsSent < 4000) return;
-      lastGpsSent = Date.now();
-      try {
-        await api("command", { action: "location", data: latest });
-      } catch (e) {
-        toast("GPS sin sincronizar: " + e.message);
+      if (pendingPickup) {
+        pendingPickup = false;
+        setPoint("pickup", latest, config.search ? null : "Mi ubicación actual");
       }
+      syncMap();
+      live();
+      sendLocation();
     },
     (e) => {
-      toast("GPS: " + e.message);
-      navigator.geolocation.clearWatch(watch);
-      watch = null;
-    },
-    { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
-  );
-  toast("Solicitando permiso de ubicación");
-}
-function updateTelemetry() {
-  window.cercaMapData = state
-    ? {
-        trip: state.trip,
-        location: latest || state.location,
-        zones: state.zones,
+      if (e.code === 1) {
+        navigator.geolocation.clearWatch(watch);
+        watch = null;
+        pendingPickup = false;
       }
-    : {};
-  if (map?.cercaMarkers) {
-    const ps = {
-      location: latest || state?.location,
-      driver: state?.trip?.driverLocation,
-    };
-    for (const [name, p] of Object.entries(ps))
-      if (p && map.cercaMarkers[name]) map.cercaMarkers[name].setPosition(p);
-  }
-  document
-    .querySelectorAll("[data-gps-label]")
-    .forEach(
-      (n) =>
-        (n.textContent = latest
-          ? `GPS ±${Math.round(latest.accuracy)} m · ${latest.lat.toFixed(5)}, ${latest.lng.toFixed(5)}`
-          : "Activa GPS"),
-    );
-  document
-    .querySelectorAll("[data-metrics]")
-    .forEach(
-      (n) =>
-        (n.textContent = `${((state?.trip?.meters || 0) / 1000).toFixed(2)} km · ${Math.floor((state?.trip?.seconds || 0) / 60)} min`),
-    );
+      if (!quiet || e.code === 1)
+        toast(
+          e.code === 1
+            ? "Activa el permiso de ubicación para usar el GPS"
+            : "No pudimos obtener tu ubicación",
+        );
+    },
+    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
+  );
 }
-document.addEventListener("click", async (e) => {
-  const b = e.target.closest("button");
-  if (!b) return;
-  if (b.dataset.tab) {
-    tab = b.dataset.tab;
+
+function stopGps() {
+  if (watch !== null) navigator.geolocation.clearWatch(watch);
+  watch = null;
+  latest = null;
+}
+
+/** Enciende el GPS cuando hace falta, sin pedir permiso por sorpresa. */
+async function autoGps() {
+  if (watch !== null || !state) return;
+  if (shouldShare()) return startGps(true);
+  try {
+    const status = await navigator.permissions.query({ name: "geolocation" });
+    if (status.state === "granted" && state.user.role !== "admin")
+      startGps(true);
+  } catch {}
+}
+
+/** Mantiene la pantalla encendida mientras el conductor está en línea. */
+async function wake() {
+  const needed =
+    state?.user.role === "conductor" && state.user.online && !document.hidden;
+  try {
+    if (needed && !wakeLock && "wakeLock" in navigator) {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => (wakeLock = null));
+    } else if (!needed && wakeLock) await wakeLock.release();
+  } catch {}
+}
+
+/* ───────── Sesión ───────── */
+
+function signOut() {
+  session = null;
+  state = null;
+  lastKey = "";
+  localStorage.removeItem("cerca-session");
+  stopGps();
+  wakeLock?.release().catch(() => {});
+  draft = freshDraft();
+  draw = [];
+  tab = "inicio";
+  ui.auth.values = {};
+  ui.auth.mode = "login";
+  clearTimeout(timer);
+  $("#connection").textContent = "";
+  render();
+}
+
+async function authenticate(form) {
+  const d = Object.fromEntries(new FormData(form)),
+    { mode, role } = ui.auth,
+    error = $("#auth-error"),
+    button = $("button.primary", form);
+  error.textContent = "";
+  button.disabled = true;
+  try {
+    if (mode === "reset") {
+      await api("reset", d, { anon: true });
+      ui.auth.mode = "login";
+      ui.auth.values = { email: d.email };
+      render();
+      return toast("Contraseña actualizada. Ya puedes iniciar sesión.");
+    }
+    if (mode === "register")
+      await api(
+        "register",
+        { ...d, role: pathRole || role, accept: !!d.accept },
+        { anon: true },
+      );
+    session = await api(
+      "login",
+      { email: d.email, password: d.password },
+      { anon: true },
+    );
+    localStorage.setItem("cerca-session", JSON.stringify(session));
+    ui.auth.values = {};
+    state = null;
     render();
-    window.scrollTo(0, 0);
+    await refresh();
+    schedule();
+  } catch (e) {
+    if ($("#auth-error")) $("#auth-error").textContent = e.message;
+  } finally {
+    button.disabled = false;
   }
-  if (b.dataset.pick) {
-    pick = b.dataset.pick;
-    tab = "mapa";
+}
+
+/* ───────── Acciones ───────── */
+
+async function shareTrip() {
+  const t = state.trip;
+  if (!t?.driver) return;
+  const text = `Voy en un taxi Cerca de ${t.origin} a ${t.destinationName}. Conductor: ${t.driver.name}. Vehículo: ${t.driver.vehicle}, placas ${t.driver.plate}.`;
+  try {
+    if (navigator.share) await navigator.share({ text });
+    else {
+      await navigator.clipboard.writeText(text);
+      toast("Datos del viaje copiados. Pégalos en un mensaje.");
+    }
+  } catch {}
+}
+
+const actions = {
+  locate() {
+    if (latest) map?.fit([latest]);
+    else startGps();
+  },
+  "gps-pickup"() {
+    if (latest)
+      return setPoint("pickup", latest, config.search ? null : "Mi ubicación actual");
+    pendingPickup = true;
+    toast("Obteniendo tu ubicación…");
+    startGps();
+  },
+  async online() {
+    const going = !state.user.online;
+    if (going) {
+      startGps();
+      if ("Notification" in window && Notification.permission === "default")
+        Notification.requestPermission().catch(() => {});
+    }
+    await command("online", { online: going });
+  },
+  share: shareTrip,
+  async notify() {
+    await Notification.requestPermission().catch(() => {});
     render();
-  }
-  if (b.dataset.action) command(b.dataset.action);
-  if (b.dataset.confirm) {
-    const a = b.dataset.confirm,
-      msg = {
-        cancel:
-          "Se registrarán $45 de banderazo. No se cobra tarjeta. ¿Cancelar?",
-        withdraw:
-          "Se buscará otro conductor sin cargo al pasajero. ¿Continuar?",
-        finish: "¿Llegaron al destino y terminó el recorrido?",
-        sos: "Enviar incidencia a la central. No llama al 911. ¿Continuar?",
-      }[a];
-    if (confirm(msg)) command(a);
-  }
-  if (b.dataset.approve)
-    command("approve", {
-      id: b.dataset.approve,
-      approved: b.dataset.value === "true",
-    });
-  if (b.dataset.resolve) command("resolve", { id: b.dataset.resolve });
-  if (b.dataset.zoneDelete && confirm("¿Eliminar cerco?"))
-    command("zone-delete", { id: b.dataset.zoneDelete });
-  const a = b.dataset.ui;
-  if (a === "auth-toggle") {
-    register = !register;
-    render();
-  }
-  if (a === "gps") gps();
-  if (a === "gps-pickup") {
-    if (!latest) return gps();
-    draft.pickup = latest;
-    $("#request [name=plat]").value = latest.lat;
-    $("#request [name=plng]").value = latest.lng;
-    toast("Recogida establecida con GPS");
-  }
-  if (a === "draw") {
-    draw = [];
-    drawing = true;
-    tab = "mapa";
-    render();
-  }
-  if (a === "finish-draw") {
-    drawing = false;
-    tab = "seguridad";
-    render();
-  }
-  if (a === "logout") {
+  },
+  async sos() {
+    if (
+      await ask({
+        title: "Enviar alerta SOS",
+        body: "Avisaremos a la central con tu ubicación y los datos del viaje. Si estás en peligro, llama también al 911.",
+        confirm: "Enviar SOS",
+        danger: true,
+      })
+    ) {
+      if (!latest) startGps(true);
+      const r = await command("sos", state.trip ? {} : { tripId: null });
+      if (r) toast("Alerta enviada a la central");
+    }
+  },
+  async cancel() {
+    const fee = state.trip.cancelFee;
+    if (
+      await ask({
+        title: "¿Cancelar el viaje?",
+        body: fee
+          ? `Tu conductor ya está en camino. Se registrará un cargo de ${money(fee)} por cancelación.`
+          : "No tiene costo en este momento.",
+        confirm: "Sí, cancelar",
+        cancel: "Seguir con el viaje",
+        danger: true,
+      })
+    )
+      await command("cancel");
+  },
+  async finish() {
+    if (
+      await ask({
+        title: "¿Finalizar el viaje?",
+        body: "Confirma que llegaron al destino.",
+        confirm: "Finalizar",
+      })
+    ) {
+      ui.stars = 5;
+      await command("finish");
+    }
+  },
+  async withdraw() {
+    if (
+      await ask({
+        title: "¿Liberar este viaje?",
+        body: "Buscaremos otro conductor para el pasajero.",
+        confirm: "Liberar viaje",
+        danger: true,
+      })
+    )
+      await command("withdraw");
+  },
+  async "no-show"() {
+    const left = Number(state.trip.noShowAt) - (Date.now() + offset);
+    if (left > 0)
+      return toast(
+        `Espera ${Math.ceil(left / 60000)} min más antes de reportar la ausencia`,
+      );
+    if (
+      await ask({
+        title: "¿El pasajero no llegó?",
+        body: "El viaje se cancelará y se registrará el cargo por cancelación al pasajero.",
+        confirm: "Reportar ausencia",
+        danger: true,
+      })
+    )
+      await command("no-show");
+  },
+  async logout() {
     try {
       await api("logout", {});
     } catch {}
-    session = null;
-    state = null;
-    lastFingerprint = "";
-    localStorage.removeItem("cerca-session");
-    if (watch !== null) navigator.geolocation.clearWatch(watch);
-    watch = null;
-    latest = null;
-    draft = { pickup: null, destination: null };
+    signOut();
+  },
+  async "delete-account"() {
+    const password = await ask({
+      title: "Eliminar tu cuenta",
+      body: "Se borrarán tus datos personales y no podrás recuperar la cuenta. Tus viajes se conservan sin tu nombre por obligaciones contables.",
+      input: {
+        label: "Escribe tu contraseña para confirmar",
+        type: "password",
+        autocomplete: "current-password",
+      },
+      confirm: "Eliminar cuenta",
+      danger: true,
+    });
+    if (!password) return;
+    const r = await command("delete-account", { password });
+    if (r?.deleted) {
+      signOut();
+      toast("Tu cuenta fue eliminada");
+    }
+  },
+  "draw-clear"() {
+    draw = [];
     render();
-  }
+  },
+};
+
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button");
+  if (!b || b.closest("dialog")) return;
+  const d = b.dataset;
+  if (d.tab) {
+    tab = d.tab;
+    render();
+    window.scrollTo(0, 0);
+  } else if (d.pick) {
+    pick = d.pick;
+    render();
+  } else if (d.auth) {
+    ui.auth.mode = d.auth;
+    render();
+  } else if (d.role) {
+    ui.auth.role = d.role;
+    render();
+  } else if (d.stars) {
+    ui.stars = Number(d.stars);
+    for (const s of b.parentElement.children)
+      s.classList.toggle("on", Number(s.dataset.stars) <= ui.stars);
+  } else if (d.result) {
+    const item = draft.results?.items[Number(d.result)];
+    if (item) setPoint(draft.results.field, item, item.name);
+  } else if (d.action) {
+    if (d.action === "accept") startGps(true);
+    await command(d.action);
+  } else if (d.approve)
+    await command("approve", { id: d.approve, approved: d.value === "true" });
+  else if (d.block) {
+    const blocked = d.value === "true";
+    if (
+      !blocked ||
+      (await ask({
+        title: "¿Suspender esta cuenta?",
+        body: "La persona no podrá iniciar sesión hasta que la reactives.",
+        confirm: "Suspender",
+        danger: true,
+      }))
+    )
+      await command("block", { id: d.block, blocked });
+  } else if (d.reset) {
+    const r = await command("reset-code", { id: d.reset });
+    if (r?.code)
+      await ask({
+        title: "Código de recuperación",
+        body: `Dicta este código a ${r.email}. Vale ${r.minutes} minutos y un solo uso. Verifica la identidad de quien lo solicita.`,
+        html: `<div class="pin">${esc(r.code)}</div>`,
+        confirm: "Listo",
+        cancel: "",
+      });
+  } else if (d.resolve) await command("resolve", { id: d.resolve });
+  else if (d.zoneDelete) {
+    if (
+      await ask({
+        title: "¿Eliminar la zona?",
+        confirm: "Eliminar",
+        danger: true,
+      })
+    )
+      await command("zone-delete", { id: d.zoneDelete });
+  } else if (d.adminCancel) {
+    if (
+      await ask({
+        title: "¿Cancelar este viaje?",
+        body: "Se cancelará sin cargo y se avisará al pasajero y al conductor.",
+        confirm: "Cancelar viaje",
+        danger: true,
+      })
+    )
+      await command("admin-cancel", { tripId: d.adminCancel });
+  } else if (d.ui && actions[d.ui]) await actions[d.ui]();
 });
+
 document.addEventListener("submit", async (e) => {
   e.preventDefault();
   const f = e.target,
     d = Object.fromEntries(new FormData(f));
-  if (f.id === "auth") {
-    try {
-      if (register) await api("register", d, true);
-      const result = await api(
-        "login",
-        { email: d.email, password: d.password },
-        true,
-      );
-      if (pathRole && result.user.role !== pathRole) {
-        await fetch("/api/logout", {
-          method: "POST",
-          headers: { Authorization: "Bearer " + result.token },
-        });
-        throw Error("Usa la interfaz de tu rol: /" + result.user.role);
-      }
-      session = result;
-      localStorage.setItem("cerca-session", JSON.stringify(session));
-      state = null;
-      render();
-      await refresh();
-    } catch (err) {
-      $("#auth-error").textContent = err.message;
-    }
-    return;
-  }
+  if (f.id === "auth") return authenticate(f);
+  if (f.dataset.search) return search(f.dataset.search, d.q);
   if (f.id === "request") {
+    if (!draft.pickup || !draft.destination) return;
     const r = await command("request", {
-      ...d,
-      count: Number(d.count),
-      pickup: { lat: Number(d.plat), lng: Number(d.plng) },
-      destination: { lat: Number(d.dlat), lng: Number(d.dlng) },
+      pickup: draft.pickup,
+      destination: draft.destination,
+      origin: draft.origin,
+      destinationName: draft.destinationName,
+      count: Number(draft.count),
+      reference: draft.reference,
     });
-    if (r) draft = { pickup: null, destination: null };
-  }
-  if (f.id === "pin") command("start", d);
-  if (f.id === "message") command("message", d);
-  if (f.id === "rating")
-    command("rate", { ...d, stars: Number(d.stars), tripId: f.dataset.tripId });
-  if (f.id === "cash")
-    command("cash", {
-      amount: Number(d.amount),
-      tripId: f.dataset.tripId || state.trip?.id,
-    });
-  if (f.id === "zone")
-    command("zone-save", {
-      ...d,
-      center: { lat: Number(d.lat), lng: Number(d.lng) },
+    if (r) {
+      draft = freshDraft();
+      pick = "pickup";
+      if ("Notification" in window && Notification.permission === "default")
+        Notification.requestPermission().catch(() => {});
+    }
+  } else if (f.id === "pin") {
+    if (await command("start", d)) f.reset();
+  } else if (f.id === "message") {
+    f.reset();
+    await command("message", d);
+  } else if (f.id === "rating") {
+    f.reset();
+    const r = await command("rate", { stars: ui.stars, comment: d.comment });
+    if (r) toast("¡Gracias por calificar!");
+    ui.stars = 5;
+  } else if (f.id === "cash") {
+    const amount = Number(d.amount) || state.trip.estimate,
+      tripId = state.trip.id;
+    if (amount < state.trip.estimate)
+      return toast("El efectivo recibido no cubre la tarifa");
+    await command("rate-passenger", { stars: ui.stars, tripId });
+    if (await command("cash", { amount, tripId })) toast("Viaje cerrado");
+    ui.stars = 5;
+  } else if (f.id === "profile") {
+    if (await command("profile", d)) toast("Datos actualizados");
+  } else if (f.id === "password") {
+    f.reset();
+    if (await command("password", d)) toast("Contraseña actualizada");
+  } else if (f.id === "tariff") {
+    const values = Object.fromEntries(
+      Object.entries(d).map(([k, v]) => [k, Number(v)]),
+    );
+    if (await command("tariff", values)) toast("Tarifas guardadas");
+  } else if (f.id === "zone") {
+    const circle = ui.zoneShape === "circle";
+    if (circle ? !draw.length : draw.length < 3)
+      return toast(
+        circle
+          ? "Toca el mapa para marcar el centro"
+          : "Marca al menos 3 puntos en el mapa",
+      );
+    const r = await command("zone-save", {
+      name: d.name,
+      purpose: d.purpose,
+      shape: ui.zoneShape,
+      center: draw[0],
       radius: Number(d.radius),
       vertices: draw,
     });
-  if (f.id === "policy")
-    command("policy", { ...d, enforcePickup: !!d.enforcePickup });
+    if (r) {
+      draw = [];
+      f.reset();
+      render();
+      toast("Zona guardada");
+    }
+  } else if (f.id === "policy") {
+    const r = await command("policy", {
+      enforcePickup: !!d.enforcePickup,
+      graceSeconds: Number(d.graceSeconds),
+      maxAccuracy: Number(d.maxAccuracy),
+      margin: Number(d.margin),
+    });
+    if (r) toast("Reglas guardadas");
+  } else if (f.id === "export") {
+    const days = Number(d.range),
+      from = days ? Date.now() - days * 86400000 : 0;
+    try {
+      const r = await fetch("/api/admin/trips.csv?from=" + from, {
+        headers: { Authorization: "Bearer " + session.token },
+      });
+      if (!r.ok) throw Error("No se pudo generar el reporte");
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await r.blob());
+      link.download = `viajes-cerca-${new Date().toISOString().slice(0, 10)}.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
 });
-render();
-refresh();
+
+document.addEventListener("input", (e) => {
+  const el = e.target;
+  if (el.dataset.draft) draft[el.dataset.draft] = el.value;
+  else if (el.form?.id === "auth")
+    ui.auth.values[el.name] = el.type === "checkbox" ? el.checked : el.value;
+  else if (el.form?.id === "cash") {
+    const change = Number(el.value) - state.trip.estimate;
+    $("#change").textContent =
+      el.value && change >= 0 ? `Cambio: ${money(change)}` : "";
+  }
+});
+document.addEventListener("change", (e) => {
+  if (e.target.dataset.uiChange === "zone-shape") {
+    ui.zoneShape = e.target.value;
+    draw = [];
+    render();
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && session) {
+    refresh();
+    wake();
+  }
+});
+window.addEventListener("online", () => session && refresh());
+window.addEventListener("offline", () => session && connection(false));
+
 setInterval(() => {
-  if (!document.hidden) refresh();
-}, 2000);
+  live();
+  // Sin movimiento el GPS no emite; se reenvía para seguir «disponible».
+  if (Date.now() - lastGpsSent > 20000) sendLocation();
+}, 1000);
+
+if ("serviceWorker" in navigator)
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+
+try {
+  config = await fetch("/config").then((r) => r.json());
+  $("#city").textContent = config.city;
+} catch {}
+render();
+await refresh();
+schedule();

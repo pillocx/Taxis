@@ -1,14 +1,16 @@
 {
   "name": "cerca-taxis",
-  "version": "0.7.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=22.13"
   },
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test",
-    "admin": "node backend/admin.mjs"
+    "test:ui": "node scripts/check-ui.mjs",
+    "admin": "node backend/admin.mjs",
+    "backup": "node scripts/backup.mjs"
   }
 }

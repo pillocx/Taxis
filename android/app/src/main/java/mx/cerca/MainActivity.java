@@ -19,7 +19,7 @@ import com.google.android.gms.maps.*;
 import com.google.android.gms.maps.model.*;
 import org.json.*;
 
-/** Hosted pilot UI and an actual native Google Maps surface. Requires HTTPS backend. */
+/** Contenedor de la app web de Cerca (HTTPS) con mapa nativo de Google opcional. */
 public class MainActivity extends Activity {
     private WebView web;
     private FrameLayout root;
@@ -34,9 +34,14 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         root=new FrameLayout(this);setContentView(root);
-        server=getPreferences(0).getString("server", "");
+        // El conductor necesita la pantalla encendida para recibir ofertas.
+        if("conductor".equals(BuildConfig.ROLE))getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // En compilaciones de distribución el servidor queda fijo (CERCA_SERVER_URL).
+        server=baked()?BuildConfig.SERVER_URL:getPreferences(0).getString("server", "");
         if(server.isEmpty())configure();else openWeb();
     }
+    private boolean baked(){return !BuildConfig.SERVER_URL.isEmpty();}
+    private String mapsKey(){try{String key=getPackageManager().getApplicationInfo(getPackageName(),PackageManager.GET_META_DATA).metaData.getString("com.google.android.geo.API_KEY", "");return key==null?"":key;}catch(Exception e){return "";}}
     private boolean valid(String value) {
         Uri u=Uri.parse(value);
         return "https".equals(u.getScheme())&&u.getHost()!=null&&u.getUserInfo()==null&&u.getQuery()==null&&u.getFragment()==null&&(u.getPath()==null||u.getPath().isEmpty()||"/".equals(u.getPath()));
@@ -49,18 +54,20 @@ public class MainActivity extends Activity {
     private void openWeb() {
         if(web!=null)web.destroy();root.removeAllViews();
         LinearLayout layout=new LinearLayout(this);layout.setOrientation(1);root.addView(layout,new FrameLayout.LayoutParams(-1,-1));
-        LinearLayout bar=new LinearLayout(this);layout.addView(bar);
-        Button maps=new Button(this);maps.setText("Google Maps nativo");bar.addView(maps,new LinearLayout.LayoutParams(0,-2,1));maps.setOnClickListener(v->openMap());
-        Button config=new Button(this);config.setText("Servidor");bar.addView(config);config.setOnClickListener(v->configure());
+        // La barra nativa solo aparece si aporta algo: mapa de Google con clave, o servidor configurable.
+        LinearLayout bar=new LinearLayout(this);
+        if(!mapsKey().isEmpty()){Button maps=new Button(this);maps.setText("Mapa con tráfico");bar.addView(maps,new LinearLayout.LayoutParams(0,-2,1));maps.setOnClickListener(v->openMap());}
+        if(!baked()){Button config=new Button(this);config.setText("Servidor");bar.addView(config);config.setOnClickListener(v->configure());}
+        if(bar.getChildCount()>0)layout.addView(bar);
         web=new WebView(this);layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));
         web.getSettings().setJavaScriptEnabled(true);web.getSettings().setDomStorageEnabled(true);web.getSettings().setGeolocationEnabled(true);web.getSettings().setAllowFileAccess(false);web.getSettings().setAllowContentAccess(false);web.getSettings().setMixedContentMode(0);
-        web.setWebViewClient(new WebViewClient(){@Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){Uri u=request.getUrl();if(sameOrigin(u))return false;if("https".equals(u.getScheme())&&"www.google.com".equals(u.getHost())&&u.getPath().startsWith("/maps/")||"tel".equals(u.getScheme())){try{startActivity(new Intent(Intent.ACTION_VIEW,u));}catch(Exception e){}}return true;}});
+        web.setWebViewClient(new WebViewClient(){@Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){Uri u=request.getUrl();if(sameOrigin(u))return false;String scheme=u.getScheme();if("https".equals(scheme)||"tel".equals(scheme)||"mailto".equals(scheme)||"sms".equals(scheme)){try{startActivity(new Intent(Intent.ACTION_VIEW,u));}catch(Exception e){}}return true;}});
         web.setWebChromeClient(new WebChromeClient(){@Override public boolean onJsConfirm(WebView view,String url,String message,JsResult result){new AlertDialog.Builder(MainActivity.this).setMessage(message).setPositiveButton("Confirmar",(dialog,which)->result.confirm()).setNegativeButton("Volver",(dialog,which)->result.cancel()).setOnCancelListener(dialog->result.cancel()).show();return true;}@Override public void onGeolocationPermissionsShowPrompt(String origin,GeolocationPermissions.Callback callback){if(!sameOrigin(Uri.parse(origin))){callback.invoke(origin,false,false);return;}if(checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED){callback.invoke(origin,true,false);return;}geoCallback=callback;geoOrigin=origin;requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,Manifest.permission.ACCESS_COARSE_LOCATION},11);}});
         web.loadUrl(server+"/"+BuildConfig.ROLE);
     }
     private boolean sameOrigin(Uri u){Uri allowed=Uri.parse(server);return "https".equals(u.getScheme())&&allowed.getHost().equals(u.getHost())&&allowed.getPort()==u.getPort();}
     private void openMap(){
-        try{String key=getPackageManager().getApplicationInfo(getPackageName(),PackageManager.GET_META_DATA).metaData.getString("com.google.android.geo.API_KEY", "");if(key.isEmpty()){new AlertDialog.Builder(this).setTitle("Falta clave de Maps").setMessage("Recompila con MAPS_ANDROID_API_KEY habilitada. La interfaz web permanece disponible.").setPositiveButton("Aceptar",null).show();return;}}catch(Exception e){return;}
+        if(mapsKey().isEmpty())return;
         web.evaluateJavascript("JSON.stringify(window.cercaMapData||{})", value->{try{JSONObject data=new JSONObject(new JSONArray("["+value+"]").getString(0));showMap(data);}catch(Exception e){new AlertDialog.Builder(this).setMessage("Inicia sesión y abre un viaje para cargar sus puntos.").setPositiveButton("Aceptar",null).show();}});
     }
     private LatLng point(JSONObject p){if(p==null||!p.has("lat")||!p.has("lng"))return null;return new LatLng(p.optDouble("lat"),p.optDouble("lng"));}

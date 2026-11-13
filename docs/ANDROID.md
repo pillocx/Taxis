@@ -1,17 +1,41 @@
-# Dos apps Android
+# Apps Android
 
-Proyecto Gradle estándar en `android/`. Requiere JDK 17+, Gradle 8.9 y Android SDK 35. Abrir esa carpeta en Android Studio o configurar `ANDROID_HOME` y usar Gradle instalado. No se incluyen binarios de Gradle Wrapper que no hayan sido verificados.
+`android/` contiene un proyecto Gradle con dos apps: **Cerca** (`app.cerca.pasajero`) y **Cerca Conductor** (`app.cerca.conductor`). Cada una abre la app web de su rol desde tu servidor HTTPS y gestiona el permiso de ubicación. La app del conductor mantiene la pantalla encendida.
 
-1. Habilitar Maps SDK for Android y facturación en Google Cloud.
-2. Crear clave restringida por paquete y huella SHA-1 del certificado: `app.cerca.pasajero` y `app.cerca.conductor`. Restringir la API a Maps SDK for Android. No publicar claves ni contraseñas en Git.
-3. Definir `MAPS_ANDROID_API_KEY` en el entorno privado de compilación. La clave web es diferente y debe tener restricciones de dominio.
-4. Desde `android/`: `gradle assemblePasajeroDebug assembleConductorDebug`. Las APK estarán en `app/build/outputs/apk/`.
-5. Introducir el mismo origen HTTPS de servidor en ambas apps. Completar registro y aprobar al conductor desde `/central`.
+Requiere JDK 17, Gradle 8.9 y Android SDK 35.
 
-Sin clave Android, el botón nativo informa que falta configuración. La web puede funcionar sin mapa, usando coordenadas y GPS. El mapa nativo muestra una instantánea de los puntos y cercos del viaje al abrirlo, con capa de tráfico y ubicación propia provista por Google. Volver a abrirlo actualiza los datos de la contraparte; no ofrece seguimiento continuo del conductor en esa superficie. El mapa web sí recibe la posición compartida por consulta periódica.
+## Compilar para pruebas
 
-La interfaz web viaja por HTTPS desde tu backend y es la que mide y envía GPS mientras está abierta. Permiso de ubicación solicitado al utilizar GPS; no hay servicio de segundo plano. El mapa nativo no calcula rutas; la navegación con instrucciones se abre en Google Maps externo.
+```bash
+gradle -p android assemblePasajeroDebug assembleConductorDebug
+```
 
-Estado de esta reconstrucción: fuentes Android añadidas, **compilación y prueba en dispositivo pendientes** por no disponer todavía de Android SDK/Gradle en este entorno. No se entregan APK nuevas como si hubieran sido verificadas. La firma anterior no se recuperó: una nueva APK debug puede exigir desinstalar la anterior y perder su caché local. Usar firma de distribución propia antes de publicar.
+Las APK quedan en `android/app/build/outputs/apk/`. Sin configuración adicional, la app pregunta la URL del servidor al abrirse.
 
-El workflow **Build both Android demos** en GitHub Actions intenta compilar ambos perfiles y adjunta sus APK debug como artifact. Revisar que el job termine correctamente antes de descargarlas. No inyecta una clave Maps: sirven para el flujo web conectado; Google Maps nativo pedirá una clave habilitada. Estas APK necesitan el servidor HTTPS. La publicación del código no prueba que ese workflow haya terminado.
+## Compilar para distribución
+
+Define estas variables en el entorno privado de compilación (nunca en Git):
+
+| Variable | Para qué |
+| --- | --- |
+| `CERCA_SERVER_URL` | URL HTTPS del servidor; queda fija y se oculta el botón «Servidor». |
+| `CERCA_KEYSTORE` | Ruta del almacén de claves de firma. |
+| `CERCA_KEYSTORE_PASSWORD`, `CERCA_KEY_ALIAS`, `CERCA_KEY_PASSWORD` | Datos de la clave de firma. |
+| `MAPS_ANDROID_API_KEY` | Opcional: activa el botón «Mapa con tráfico» (Google Maps nativo). |
+
+```bash
+gradle -p android bundlePasajeroRelease bundleConductorRelease
+```
+
+Guarda el almacén de claves y sus contraseñas en un lugar seguro: sin ellos no podrás publicar actualizaciones.
+
+## Google Maps nativo (opcional)
+
+La app ya muestra el mapa web. Si además quieres la capa de tráfico de Google, habilita Maps SDK for Android en Google Cloud, crea una clave restringida por paquete y huella SHA-1 para ambos paquetes y compila con `MAPS_ANDROID_API_KEY`. Sin clave el botón no aparece.
+
+## Estado
+
+- El workflow **Android** de GitHub Actions compila ambas APK de depuración en cada cambio de `android/` y las adjunta como artefacto.
+- No se ha probado en dispositivos físicos ni se ha generado un paquete firmado.
+- La ubicación se envía solo con la app abierta: no hay servicio en segundo plano ni notificaciones push. Para un conductor esto significa mantener la app en pantalla durante la jornada.
+- Publicar en Google Play requiere, además, la ficha de la tienda, la declaración de uso de ubicación y la política de privacidad pública (`/privacidad`).

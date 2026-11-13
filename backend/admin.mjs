@@ -8,7 +8,7 @@ try {
       role: "admin",
       email: process.env.ADMIN_EMAIL,
       password: process.env.ADMIN_PASSWORD,
-      name: "Central Cerca",
+      name: process.env.ADMIN_NAME || "Central Cerca",
     },
     true,
   );

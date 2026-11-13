@@ -1,28 +1,299 @@
 import http from "node:http";
-import { readFile } from "node:fs/promises";
-import { service, fail } from "./backend/service.mjs";
-export function createApp({ database = ":memory:" } = {}) {
-  const store = service(database),
-    buckets = new Map();
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { join, relative, sep } from "node:path";
+import { service, fail, point } from "./backend/service.mjs";
+import { places } from "./backend/places.mjs";
+
+export const VERSION = "1.0.0";
+const PUBLIC = fileURLToPath(new URL("./public/", import.meta.url));
+const TYPES = {
+  html: "text/html; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+  webmanifest: "application/manifest+json",
+  txt: "text/plain; charset=utf-8",
+};
+const PAGES = {
+  "/": "index.html",
+  "/pasajero": "index.html",
+  "/conductor": "index.html",
+  "/central": "index.html",
+  "/terminos": "terminos.html",
+  "/privacidad": "privacidad.html",
+};
+// Peticiones por minuto. Los accesos se limitan por IP; el resto, por sesión,
+// porque muchos teléfonos comparten IP en la red celular. El tope por IP es alto
+// y solo frena abusos.
+const LIMITS = { auth: 30, places: 40, api: 300, ip: 6000 };
+
+function walk(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)],
+  );
+}
+const escapeHtml = (x) =>
+  String(x).replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+
+export function createApp({
+  database = ":memory:",
+  env = process.env,
+  fetchImpl = fetch,
+  now = Date.now,
+  log = () => {},
+} = {}) {
+  const [lat, lng] = String(env.MAP_CENTER || "")
+      .split(",")
+      .map(Number),
+    center =
+      Number.isFinite(lat) && Number.isFinite(lng)
+        ? { lat, lng }
+        : { lat: 20.12, lng: -98.74 };
+  const settings = {
+    version: VERSION,
+    city: env.CITY_NAME || "Pachuca",
+    center,
+    tiles:
+      env.MAP_TILE_URL ?? "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    tileAttribution:
+      env.MAP_TILE_ATTRIBUTION ?? "© colaboradores de OpenStreetMap",
+    googleMapsKey: env.GOOGLE_MAPS_WEB_KEY || "",
+    supportPhone: env.SUPPORT_PHONE || "",
+    supportEmail: env.SUPPORT_EMAIL || "",
+    legalName: env.LEGAL_NAME || "",
+  };
+  const store = service(database, {
+      now,
+      timeZone: env.TIME_ZONE || "America/Mexico_City",
+    }),
+    geo = places({
+      geocoderUrl: (
+        env.GEOCODER_URL ?? "https://nominatim.openstreetmap.org"
+      ).replace(/\/+$/, ""),
+      routingUrl: (env.ROUTING_URL || "").replace(/\/+$/, ""),
+      center,
+      userAgent: `CercaTaxis/${VERSION}${settings.supportEmail ? ` (${settings.supportEmail})` : ""}`,
+      fetchImpl,
+    }),
+    buckets = new Map(),
+    development = env.NODE_ENV === "development",
+    secure = String(env.PUBLIC_ORIGIN || "").startsWith("https://");
+  settings.search = geo.enabled.search;
+
+  // Archivos estáticos: lista cerrada leída al arrancar (sin rutas del cliente).
+  const files = new Map();
+  function load(name) {
+    let body = readFileSync(join(PUBLIC, name));
+    if (name.endsWith(".html"))
+      body = Buffer.from(
+        body
+          .toString()
+          .replaceAll("{{CITY}}", escapeHtml(settings.city))
+          .replaceAll(
+            "{{LEGAL_NAME}}",
+            escapeHtml(settings.legalName || "el operador del servicio Cerca"),
+          )
+          .replaceAll(
+            "{{SUPPORT}}",
+            escapeHtml(
+              [settings.supportEmail, settings.supportPhone]
+                .filter(Boolean)
+                .join(" · ") || "los datos de contacto publicados en la app",
+            ),
+          ),
+      );
+    return {
+      body,
+      type: TYPES[name.split(".").pop()] || "application/octet-stream",
+      etag: '"' + createHash("sha1").update(body).digest("base64url") + '"',
+    };
+  }
+  for (const path of walk(PUBLIC)) {
+    const name = relative(PUBLIC, path).split(sep).join("/");
+    files.set(name, load(name));
+  }
+
+  const tileHost = settings.tiles
+    ? new URL(settings.tiles.replace(/\{[^}]+\}/g, "x")).origin.replace(
+        "//x.",
+        "//*.",
+      )
+    : "";
+  const csp = [
+    "default-src 'self'",
+    "script-src 'self' https://maps.googleapis.com https://maps.gstatic.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    `img-src 'self' data: blob: ${tileHost} https://*.googleapis.com https://*.gstatic.com https://*.google.com https://*.ggpht.com`,
+    "font-src 'self' https://fonts.gstatic.com",
+    "connect-src 'self' https://*.googleapis.com https://maps.gstatic.com",
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+
+  function clientIp(req) {
+    // Solo se confía en X-Forwarded-For detrás de un proxy propio.
+    if (env.TRUST_PROXY === "1") {
+      const hops = String(req.headers["x-forwarded-for"] || "")
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean);
+      if (hops.length) return hops[hops.length - 1];
+    }
+    return req.socket.remoteAddress || "";
+  }
+  function limit(who, kind) {
+    const key = who + "|" + kind,
+      at = Date.now();
+    let bucket = buckets.get(key);
+    if (!bucket || at > bucket.until) {
+      bucket = { n: 0, until: at + 60000 };
+      buckets.set(key, bucket);
+    }
+    if (++bucket.n > LIMITS[kind])
+      throw fail(429, "Demasiadas solicitudes. Espera un momento.");
+    if (buckets.size > 10000)
+      for (const [k, v] of buckets) if (v.until < at) buckets.delete(k);
+  }
+  async function body(req) {
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 100000) throw fail(413, "Petición demasiado grande");
+      chunks.push(chunk);
+    }
+    try {
+      const value = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+      return value && typeof value === "object" ? value : {};
+    } catch {
+      throw fail(400, "JSON inválido");
+    }
+  }
+
+  async function api(req, res, url, send) {
+    const path = url.pathname,
+      method = req.method,
+      kind = /\/(login|register|reset)$/.test(path)
+        ? "auth"
+        : /\/(places|reverse)$/.test(path)
+          ? "places"
+          : "api";
+    limit(clientIp(req), kind === "auth" ? "auth" : "ip");
+    const d = method === "POST" ? await body(req) : {};
+    if (path === "/api/register" && method === "POST")
+      return send(201, store.register(d));
+    if (path === "/api/login" && method === "POST")
+      return send(200, store.login(d));
+    if (path === "/api/reset" && method === "POST")
+      return send(200, store.reset(d));
+
+    const token = req.headers.authorization?.replace(/^Bearer /, ""),
+      user = store.authenticate(token);
+    limit(user.id, kind);
+    if (path === "/api/state" && method === "GET")
+      return send(200, store.snapshot(user.id));
+    if (path === "/api/logout" && method === "POST") {
+      store.logout(token);
+      return send(200, { ok: true });
+    }
+    if (path === "/api/command" && method === "POST") {
+      const data = d.data && typeof d.data === "object" ? d.data : {},
+        ctx = { token };
+      if (["quote", "request"].includes(d.action) && geo.enabled.route)
+        ctx.route = await geo.route(
+          point(data.pickup),
+          point(data.destination),
+        );
+      const result = store.command(
+        user.id,
+        d.action,
+        data,
+        req.headers["idempotency-key"],
+        ctx,
+      );
+      if (result.ok === false) throw fail(400, result.error);
+      if (result.deleted) return send(200, result);
+      // La posición se envía a menudo; el estado llega por /api/state.
+      if (d.action === "location") return send(200, result);
+      return send(200, { ...result, state: store.snapshot(user.id) });
+    }
+    if (path === "/api/places" && method === "GET")
+      return send(200, {
+        results: await geo.search(url.searchParams.get("q")),
+      });
+    if (path === "/api/reverse" && method === "GET")
+      return send(200, {
+        place: await geo.reverse(
+          point({
+            lat: Number(url.searchParams.get("lat")),
+            lng: Number(url.searchParams.get("lng")),
+          }),
+        ),
+      });
+    if (path === "/api/admin/trips.csv" && method === "GET") {
+      if (user.role !== "admin") throw fail(403, "Solo central");
+      const from = Number(url.searchParams.get("from")) || 0,
+        to = Number(url.searchParams.get("to")) || Number.MAX_SAFE_INTEGER;
+      res.writeHead(200, {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="viajes-cerca.csv"',
+      });
+      return res.end(store.exportTrips(from, to));
+    }
+    throw fail(404, "No encontrado");
+  }
+
   const server = http.createServer(async (req, res) => {
-    res.setHeader("Cache-Control", "no-store");
+    const started = Date.now();
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader(
+      "Permissions-Policy",
+      "geolocation=(self), camera=(), microphone=(), payment=()",
+    );
+    if (secure)
+      res.setHeader(
+        "Strict-Transport-Security",
+        "max-age=31536000; includeSubDomains",
+      );
     const send = (status, value) => {
-      res.writeHead(status, { "Content-Type": "application/json" });
+      res.writeHead(status, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
       res.end(JSON.stringify(value));
     };
+    let path = "?";
     try {
-      const path = new URL(req.url, "http://localhost").pathname,
-        origin = req.headers.origin;
-      const allowed = [
-        process.env.PUBLIC_ORIGIN,
-        "https://appassets.androidplatform.net",
-        `http://${req.headers.host}`,
-      ].filter(Boolean);
+      const url = new URL(req.url, "http://localhost");
+      path = url.pathname;
+      const origin = req.headers.origin,
+        allowed = [
+          env.PUBLIC_ORIGIN,
+          "https://appassets.androidplatform.net",
+          `http://${req.headers.host}`,
+          `https://${req.headers.host}`,
+        ].filter(Boolean);
       if (origin && !allowed.includes(origin))
         throw fail(403, "Origen no permitido");
-      if (origin) res.setHeader("Access-Control-Allow-Origin", origin);
+      if (origin) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Vary", "Origin");
+      }
       res.setHeader(
         "Access-Control-Allow-Headers",
         "Authorization,Content-Type,Idempotency-Key",
@@ -32,96 +303,62 @@ export function createApp({ database = ":memory:" } = {}) {
         res.writeHead(204);
         return res.end();
       }
-      if (path === "/health") return send(200, { ok: true, version: "0.7.0" });
-      if (path === "/config" && req.method === "GET")
-        return send(200, {
-          googleMapsKey: process.env.GOOGLE_MAPS_WEB_KEY || "",
-        });
-      if (path.startsWith("/api/")) {
-        const ip =
-            req.socket.remoteAddress +
-            (["login", "register"].some((x) => path.endsWith(x))
-              ? "auth"
-              : "api"),
-          now = Date.now();
-        let bucket = buckets.get(ip);
-        if (!bucket || now > bucket.until) {
-          bucket = { n: 0, until: now + 60000 };
-          buckets.set(ip, bucket);
-        }
-        if (++bucket.n > (ip.endsWith("auth") ? 20 : 600))
-          throw fail(429, "Demasiadas solicitudes");
-        if (buckets.size > 10000)
-          for (const [k, v] of buckets) if (v.until < now) buckets.delete(k);
-        let d = {};
-        if (req.method === "POST") {
-          let size = 0,
-            body = "";
-          for await (const chunk of req) {
-            size += chunk.length;
-            if (size > 100000) throw fail(413, "Petición demasiado grande");
-            body += chunk;
-          }
-          try {
-            d = JSON.parse(body || "{}");
-          } catch {
-            throw fail(400, "JSON inválido");
-          }
-        }
-        if (path === "/api/register" && req.method === "POST")
-          return send(201, store.register(d));
-        if (path === "/api/login" && req.method === "POST")
-          return send(200, store.login(d));
-        const token = req.headers.authorization?.replace(/^Bearer /, ""),
-          user = store.authenticate(token);
-        if (path === "/api/state" && req.method === "GET")
-          return send(200, store.snapshot(user.id));
-        if (path === "/api/logout" && req.method === "POST") {
-          store.logout(token);
-          return send(200, { ok: true });
-        }
-        if (path === "/api/command" && req.method === "POST") {
-          const result = store.command(
-            user.id,
-            d.action,
-            d.data,
-            req.headers["idempotency-key"],
-          );
-          return send(200, { ...result, state: store.snapshot(user.id) });
-        }
-        throw fail(404, "No encontrado");
+      if (path === "/health") {
+        const ok = store.healthy();
+        return send(ok ? 200 : 503, { ok, version: VERSION });
       }
-      const files = {
-        "/": "index.html",
-        "/pasajero": "index.html",
-        "/conductor": "index.html",
-        "/central": "index.html",
-        "/app.js": "app.js",
-        "/style.css": "style.css",
-        "/map.js": "map.js",
-      };
-      if (req.method !== "GET" || !files[path])
+      if (path === "/config" && req.method === "GET")
+        return send(200, settings);
+      if (path.startsWith("/api/")) return await api(req, res, url, send);
+
+      const name = PAGES[path] || path.slice(1);
+      if (!["GET", "HEAD"].includes(req.method) || !files.has(name))
         throw fail(404, "No encontrado");
-      const file = files[path],
-        data = await readFile(new URL("./public/" + file, import.meta.url));
-      res.setHeader(
-        "Content-Security-Policy",
-        "default-src 'self'; script-src 'self' https://maps.googleapis.com https://maps.gstatic.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; connect-src 'self' https://*.googleapis.com https://maps.gstatic.com; font-src https://fonts.gstatic.com; frame-src https://maps.google.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
-      );
+      const file = development ? load(name) : files.get(name);
+      res.setHeader("Content-Security-Policy", csp);
+      res.setHeader("ETag", file.etag);
+      // Siempre se revalida: una versión nueva llega sin limpiar caché.
+      res.setHeader("Cache-Control", "no-cache");
+      if (req.headers["if-none-match"] === file.etag) {
+        res.writeHead(304);
+        return res.end();
+      }
       res.writeHead(200, {
-        "Content-Type": file.endsWith(".js")
-          ? "text/javascript"
-          : file.endsWith(".css")
-            ? "text/css"
-            : "text/html; charset=utf-8",
+        "Content-Type": file.type,
+        "Content-Length": file.body.length,
       });
-      res.end(data);
+      res.end(req.method === "HEAD" ? undefined : file.body);
     } catch (e) {
+      if (!e.status)
+        log({ level: "error", path, error: String(e.stack || e) });
+      if (res.headersSent) return res.end();
       send(e.status || 500, {
-        error: e.status ? e.message : "Error interno; vuelve a intentar",
+        error: e.status
+          ? e.message
+          : "Tuvimos un problema. Vuelve a intentar en un momento.",
       });
+    } finally {
+      if (path.startsWith("/api/") && path !== "/api/state")
+        log({
+          level: "info",
+          method: req.method,
+          path,
+          status: res.statusCode,
+          ms: Date.now() - started,
+        });
     }
   });
+  server.requestTimeout = 30000;
+  server.headersTimeout = 15000;
+  const timer = setInterval(() => {
+    try {
+      store.cleanup();
+    } catch (e) {
+      log({ level: "error", path: "cleanup", error: String(e) });
+    }
+  }, 30000);
+  timer.unref();
+
   return {
     store,
     server,
@@ -131,6 +368,8 @@ export function createApp({ database = ":memory:" } = {}) {
       );
     },
     close() {
+      clearInterval(timer);
+      server.closeIdleConnections?.();
       return new Promise((r) =>
         server.close(() => {
           store.close();
@@ -140,18 +379,22 @@ export function createApp({ database = ":memory:" } = {}) {
     },
   };
 }
-if (process.argv[1] === new URL(import.meta.url).pathname) {
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const app = createApp({
     database: process.env.DATABASE_PATH || ".data/cerca.sqlite",
+    log: (entry) =>
+      console.log(JSON.stringify({ time: new Date().toISOString(), ...entry })),
   });
   const a = await app.listen(
     Number(process.env.PORT || 3000),
     process.env.HOST || "127.0.0.1",
   );
-  console.log("Cerca escuchando en puerto " + a.port);
+  console.log(`Cerca ${VERSION} escuchando en el puerto ${a.port}`);
   for (const signal of ["SIGINT", "SIGTERM"])
     process.once(signal, async () => {
+      setTimeout(() => process.exit(1), 8000).unref();
       await app.close();
-      process.exit();
+      process.exit(0);
     });
 }
