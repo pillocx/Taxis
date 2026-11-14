@@ -14,7 +14,10 @@ const server = spawn("node", ["scripts/ui-server.mjs"], {
 });
 const [line] = await once(server.stdout, "data");
 const base = "http://127.0.0.1:" + String(line).trim();
-const browser = await chromium.launch();
+const browser = await chromium.launch({
+  args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
+});
+const photo = new URL("../public/icon-512.png", import.meta.url).pathname;
 const errors = [];
 const password = "fixture-password-123";
 
@@ -22,7 +25,7 @@ async function open(path, width = 390) {
   const context = await browser.newContext({
     viewport: { width, height: 844 },
     geolocation: { latitude: 20.12, longitude: -98.74, accuracy: 8 },
-    permissions: ["geolocation"],
+    permissions: ["geolocation", "camera"],
     serviceWorkers: "block",
   });
   const page = await context.newPage();
@@ -47,6 +50,13 @@ async function register(page, role) {
   await page.check("[name=accept]");
   await page.click("#auth button.primary");
   await page.waitForSelector("#tabs button");
+  // Primer ingreso: confirmar el número con el código de WhatsApp.
+  await page.waitForSelector("text=Confirma tu número");
+  await page.click("[data-ui=otp-send]");
+  const code = (await page.textContent(".notice strong")).trim();
+  await page.fill("#otp input", code);
+  await page.click("#otp button");
+  await page.waitForSelector("#toast.show:has-text('verificado')");
 }
 const shot = async (page, name) => {
   if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true });
@@ -66,8 +76,22 @@ try {
 
   const driver = await open("/conductor");
   await register(driver, "conductor");
-  await driver.waitForSelector("text=Estamos revisando tus datos");
-  await shot(driver, "03-conductor-en-revision");
+  await driver.waitForSelector("text=Completa tu registro");
+  await shot(driver, "03-conductor-documentos");
+  await driver.click("[data-selfie=selfie]");
+  await driver.waitForSelector("[data-cam=shot]:not([disabled])");
+  await shot(driver, "03b-conductor-selfie");
+  await driver.click("[data-cam=shot]");
+  await driver.waitForSelector("#toast.show:has-text('Selfie enviada')");
+  for (const kind of ["ine_front", "ine_back", "license", "tarjeton", "circulation", "concession", "insurance", "vehicle"]) {
+    const [chooser] = await Promise.all([
+      driver.waitForEvent("filechooser"),
+      driver.click(`[data-upload=${kind}]`),
+    ]);
+    await chooser.setFiles(photo);
+    await driver.waitForSelector(`.doc:has([data-upload=${kind}]) .badge:has-text('En revisión')`);
+  }
+  await driver.waitForSelector("text=Estamos revisando tus documentos");
 
   const passenger = await open("/pasajero");
   await register(passenger, "pasajero");
@@ -80,7 +104,12 @@ try {
   await admin.click("#auth button.primary");
   await admin.waitForSelector("#tabs button");
   await admin.click("[data-tab=flota]");
-  await admin.click("[data-approve]");
+  await admin.click("[data-docs]");
+  await admin.waitForFunction(
+    () => [...document.querySelectorAll("#dialog img")].filter((i) => i.naturalWidth > 0).length === 9,
+  );
+  await shot(admin, "04a-central-documentos");
+  await admin.click("[data-dialog=ok]");
   await admin.waitForSelector("text=Retirar aprobación");
   await shot(admin, "04-central-flota");
 
@@ -240,6 +269,66 @@ try {
   await passenger.click("[data-tab=cuenta]");
   await shot(passenger, "19-pasajero-cuenta");
 
+  // Propietario: registra su unidad y acepta a un chofer que no es dueño.
+  const owner = await open("/propietario");
+  await owner.click("[data-auth=register]");
+  await owner.fill("[name=name]", "Rafael Hernández");
+  await owner.fill("[name=phone]", "7715556666");
+  await owner.fill("[name=email]", "dueno@example.test");
+  await owner.fill("[name=password]", password);
+  await owner.check("[name=accept]");
+  await owner.click("#auth button.primary");
+  await owner.waitForSelector("text=Confirma tu número");
+  await owner.click("[data-ui=otp-send]");
+  await owner.fill("#otp input", (await owner.textContent(".notice strong")).trim());
+  await owner.click("#otp button");
+  await owner.waitForSelector("#vehicle-add");
+  await owner.fill("#vehicle-add [name=plate]", "pac-777");
+  await owner.fill("#vehicle-add [name=vehicle]", "Nissan Versa blanco 2024");
+  await owner.selectOption("#vehicle-add [name=category]", "plus");
+  await owner.click("#vehicle-add button");
+  await owner.waitForSelector("h2:has-text('PAC-777')");
+  for (const kind of ["circulation", "concession", "insurance", "vehicle"]) {
+    const [chooser] = await Promise.all([
+      owner.waitForEvent("filechooser"),
+      owner.click(`[data-upload=${kind}]`),
+    ]);
+    await chooser.setFiles(photo);
+    await owner.waitForSelector(`.doc:has([data-upload=${kind}]) .badge:has-text('En revisión')`);
+  }
+
+  const hired = await open("/conductor");
+  await hired.click("[data-auth=register]");
+  await hired.click("[data-owns='0']");
+  await hired.fill("[name=name]", "Luis Pérez");
+  await hired.fill("[name=phone]", "7717778888");
+  await hired.fill("[name=plate]", "PAC-777");
+  await hired.fill("[name=email]", "chofer2@example.test");
+  await hired.fill("[name=password]", password);
+  await hired.check("[name=accept]");
+  await hired.click("#auth button.primary");
+  await hired.waitForSelector("text=Confirma tu número");
+  await hired.click("[data-ui=otp-send]");
+  await hired.fill("#otp input", (await hired.textContent(".notice strong")).trim());
+  await hired.click("#otp button");
+  await hired.waitForSelector("text=Esperando que");
+  await shot(hired, "25-chofer-solicitud");
+
+  await owner.waitForSelector("[data-link][data-accept='1']");
+  await shot(owner, "26-propietario-unidades");
+  await owner.click("[data-link][data-accept='1']");
+  await owner.waitForSelector(".driver-row:has-text('Luis Pérez')");
+  await hired.waitForSelector("h3:has-text('PAC-777')");
+  assert.match(await hired.textContent(".sheet"), /Rafael Hernández/);
+  await shot(hired, "27-chofer-unidad-asignada");
+
+  await admin.click("[data-tab=flota]");
+  await admin.click("[data-fleet=propietario]");
+  await admin.waitForSelector("[data-unit]");
+  await shot(admin, "28-central-propietarios");
+  await owner.context().close();
+  await hired.context().close();
+
   for (const [page, name] of [
     [passenger, "pasajero"],
     [driver, "conductor"],
@@ -248,7 +337,7 @@ try {
     await noOverflow(page, name);
   assert.deepEqual(errors, []);
   console.log(
-    "OK: registro, aprobación, GPS, búsqueda, cotización, oferta, PIN, chat, cobro en efectivo y con tarjeta, saldos, calificación, cancelación, tarifas y SOS. Sin errores de JavaScript.",
+    "OK: registro, aprobación, GPS, búsqueda, cotización, oferta, PIN, chat, cobro en efectivo y con tarjeta, saldos, calificación, cancelación, tarifas, SOS y propietario con chofer. Sin errores de JavaScript.",
   );
 } finally {
   await browser.close();

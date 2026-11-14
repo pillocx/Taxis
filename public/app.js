@@ -1,5 +1,15 @@
 // Controlador: sesión, sincronización con el servidor, GPS, mapa y eventos.
-import { $, esc, money, toast, ask, alertUser, systemNotice } from "./ui.js";
+import {
+  $,
+  esc,
+  money,
+  toast,
+  ask,
+  alertUser,
+  systemNotice,
+  shrink,
+  captureSelfie,
+} from "./ui.js";
 import { createMap } from "./map.js";
 import {
   authView,
@@ -7,13 +17,20 @@ import {
   navigation,
   quoteBox,
   chatMessages,
+  reviewView,
+  unitReview,
 } from "./views.js";
 
 const OPEN = ["requested", "accepted", "arrived", "active"];
 const ASSIGNED = ["accepted", "arrived", "active"];
 const MAP_POINT = "Punto marcado en el mapa";
 const pathRole =
-  { "/conductor": "conductor", "/central": "admin", "/pasajero": "pasajero" }[
+  {
+    "/conductor": "conductor",
+    "/central": "admin",
+    "/pasajero": "pasajero",
+    "/propietario": "propietario",
+  }[
     location.pathname
   ] || null;
 const app = $("#app"),
@@ -63,11 +80,13 @@ let state = null,
 const ui = {
   auth: {
     mode: "login",
-    role: pathRole === "conductor" ? "conductor" : "pasajero",
+    role: ["conductor", "propietario"].includes(pathRole) ? pathRole : "pasajero",
+    owns: true,
     values: {},
   },
   stars: 5,
   zoneShape: "circle",
+  verify: { sent: false, demo: "", until: 0, wait: 0 },
 };
 const context = () => ({
   state,
@@ -194,6 +213,11 @@ function schedule() {
 
 /** Incorpora un estado nuevo del servidor y actualiza la pantalla. */
 function apply(next, force = false) {
+  // Los operadores usan la misma consola que la administración, con menos permisos.
+  if (next.user.role === "operador") {
+    next.user.role = "admin";
+    next.user.operator = true;
+  }
   const prev = state;
   state = next;
   offset = next.now - Date.now();
@@ -224,7 +248,8 @@ function apply(next, force = false) {
       prev.trip?.id !== next.trip?.id ||
       prev.trip?.status !== next.trip?.status ||
       prev.trip?.paid !== next.trip?.paid ||
-      prev.user.approved !== next.user.approved,
+      prev.user.approved !== next.user.approved ||
+      prev.user.phoneVerified !== next.user.phoneVerified,
     focused = document.activeElement,
     typing =
       app.contains(focused) && focused.matches("input,textarea,select");
@@ -752,7 +777,12 @@ async function authenticate(form) {
     if (mode === "register")
       await api(
         "register",
-        { ...d, role: pathRole || role, accept: !!d.accept },
+        {
+          ...d,
+          role,
+          accept: !!d.accept,
+          owner: role === "conductor" ? ui.auth.owns : undefined,
+        },
         { anon: true },
       );
     session = await api(
@@ -770,6 +800,174 @@ async function authenticate(form) {
     if ($("#auth-error")) $("#auth-error").textContent = e.message;
   } finally {
     button.disabled = false;
+  }
+}
+
+/* ───────── Registro: documentos y selfies ───────── */
+
+async function sendFile(kind, blob, vehicle) {
+  const r = await fetch(
+    "/api/documents?kind=" + kind + (vehicle ? "&vehicle=" + encodeURIComponent(vehicle) : ""),
+    {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + session.token,
+      "Content-Type": blob.type || "image/jpeg",
+    },
+    body: blob,
+    },
+  );
+  const value = await r.json().catch(() => ({}));
+  if (!r.ok) throw Error(value.error || "No pudimos subir el archivo");
+  return value;
+}
+
+/** Elige una foto (cámara o galería) o PDF y la sube. */
+function pickDocument(kind, vehicle) {
+  const input = Object.assign(document.createElement("input"), {
+    type: "file",
+    accept: "image/*,application/pdf",
+  });
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) return;
+    document.body.classList.add("busy");
+    try {
+      await sendFile(kind, await shrink(file), vehicle);
+      toast("Documento enviado a revisión");
+      await refresh();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      document.body.classList.remove("busy");
+    }
+  };
+  input.click();
+}
+
+async function takeSelfie(kind, title) {
+  const blob = await captureSelfie(title);
+  if (!blob) return false;
+  try {
+    await sendFile(kind, blob);
+    return true;
+  } catch (e) {
+    toast(e.message);
+    return false;
+  }
+}
+
+/** Carga con la sesión las imágenes de documentos del diálogo. */
+function loadImages(urls) {
+  for (const img of document.querySelectorAll("#dialog [data-doc-src]"))
+    fetch("/api/documents/" + img.dataset.docSrc, {
+      headers: { Authorization: "Bearer " + session.token },
+    })
+      .then((r) => r.blob())
+      .then((b) => {
+        const url = URL.createObjectURL(b);
+        urls.push(url);
+        img.src = url;
+        img.onclick = () => window.open(url, "_blank");
+      })
+      .catch(() => {});
+}
+
+/** Revisión de documentos de una unidad (central). */
+async function reviewUnit(vehicleId) {
+  let data;
+  try {
+    data = (await api("admin/documents?vehicle=" + vehicleId)).vehicle;
+  } catch (e) {
+    return toast(e.message);
+  }
+  const urls = [],
+    open = ask({
+      title: "Unidad " + data.plate,
+      html: unitReview(data),
+      confirm: data.approved ? "Cerrar" : "Aprobar unidad",
+      cancel: data.approved ? "Retirar aprobación" : "Cerrar",
+    });
+  $("#dialog").classList.add("wide");
+  loadImages(urls);
+  const handler = (e) => docActions(e, handler, () => reviewUnit(vehicleId));
+  $("#dialog").addEventListener("click", handler);
+  const ok = await open;
+  $("#dialog").removeEventListener("click", handler);
+  $("#dialog").classList.remove("wide");
+  urls.forEach((u) => URL.revokeObjectURL(u));
+  if (ok && !data.approved) {
+    if (await command("vehicle-approve", { id: vehicleId, approved: true }))
+      toast("Unidad aprobada");
+  } else if (!ok && data.approved) {
+    if (
+      await ask({
+        title: "¿Retirar la aprobación?",
+        body: `La unidad ${data.plate} dejará de recibir viajes hasta que la apruebes de nuevo.`,
+        confirm: "Retirar aprobación",
+        cancel: "No",
+        danger: true,
+      })
+    )
+      await command("vehicle-approve", { id: vehicleId, approved: false });
+  }
+  loadFleet();
+}
+
+/** Abrir PDF o rechazar un documento desde un diálogo de revisión. */
+async function docActions(e, handler, reopen) {
+  const reject = e.target.closest("[data-doc-reject]"),
+    pdf = e.target.closest("[data-doc-open]");
+  if (pdf) {
+    const r = await fetch("/api/documents/" + pdf.dataset.docOpen, {
+      headers: { Authorization: "Bearer " + session.token },
+    });
+    window.open(URL.createObjectURL(await r.blob()), "_blank");
+  }
+  if (reject) {
+    const id = reject.dataset.docReject;
+    $("#dialog").removeEventListener("click", handler);
+    $("#dialog").classList.remove("wide");
+    $("#dialog").close();
+    const note = await ask({
+      title: "Rechazar documento",
+      body: "Quien lo subió verá el motivo y podrá subirlo de nuevo.",
+      input: { label: "Motivo (ej. foto borrosa, documento vencido)" },
+      confirm: "Rechazar",
+      danger: true,
+    });
+    if (note) await command("doc-review", { id, status: "rejected", note });
+    reopen();
+  }
+}
+
+/** Muestra los documentos de un chofer para revisarlos (central). */
+async function reviewDocuments(userId) {
+  let data;
+  try {
+    data = await api("admin/documents?user=" + userId);
+  } catch (e) {
+    return toast(e.message);
+  }
+  const urls = [],
+    open = ask({
+      title: "Documentos del chofer",
+      html: reviewView(data),
+      confirm: data.user.approved ? "Cerrar" : "Aprobar chofer",
+      cancel: data.user.approved ? "" : "Cerrar",
+    });
+  $("#dialog").classList.add("wide");
+  loadImages(urls);
+  const handler = (e) => docActions(e, handler, () => reviewDocuments(userId));
+  $("#dialog").addEventListener("click", handler);
+  const approve = await open;
+  $("#dialog").removeEventListener("click", handler);
+  $("#dialog").classList.remove("wide");
+  urls.forEach((u) => URL.revokeObjectURL(u));
+  if (approve && !data.user.approved) {
+    if (await command("approve", { id: userId, approved: true }))
+      toast("Chofer aprobado");
+    loadFleet();
   }
 }
 
@@ -802,6 +1000,13 @@ const actions = {
   },
   async online() {
     const going = !state.user.online;
+    if (going && state.verification?.shiftSelfie) {
+      const ok = await takeSelfie(
+        "shift",
+        "Selfie para iniciar tu jornada",
+      );
+      if (!ok) return;
+    }
     if (going) {
       startGps();
       if ("Notification" in window && Notification.permission === "default")
@@ -941,6 +1146,36 @@ const actions = {
     if (await command("close", { tripId })) toast("Viaje cerrado");
     ui.stars = 5;
   },
+  async "leave-unit"() {
+    if (
+      await ask({
+        title: "¿Dejar esta unidad?",
+        body: "No podrás recibir viajes hasta que te asignen otra unidad.",
+        confirm: "Dejar unidad",
+        danger: true,
+      })
+    )
+      await command("unassign", {});
+  },
+  async "otp-send"() {
+    try {
+      const r = await api("verify/send", {});
+      ui.verify = {
+        sent: true,
+        demo: r.code || "",
+        until: Date.now() + offset + 60000,
+        wait: 60,
+      };
+      setTimeout(() => {
+        ui.verify.wait = 0;
+        if (!state?.user.phoneVerified) render();
+      }, 60000);
+      render();
+      toast("Te enviamos el código por WhatsApp");
+    } catch (e) {
+      toast(e.message);
+    }
+  },
   "draw-clear"() {
     draw = [];
     render();
@@ -957,7 +1192,34 @@ document.addEventListener("click", async (e) => {
     window.scrollTo(0, 0);
     if (tab === "actividad" && !history) loadHistory();
     if (tab === "flota") loadFleet();
-  } else if (d.payment) {
+  } else if (d.upload) pickDocument(d.upload, d.vehicle);
+  else if (d.unit) reviewUnit(d.unit);
+  else if (d.link) {
+    const accept = d.accept === "1";
+    if (
+      accept ||
+      (await ask({ title: "¿Rechazar la solicitud?", confirm: "Rechazar", danger: true }))
+    )
+      if (await command("link-respond", { id: d.link, accept }))
+        toast(accept ? "Chofer aceptado" : "Solicitud rechazada");
+  } else if (d.unassign) {
+    if (
+      await ask({
+        title: `¿Quitar a ${d.name}?`,
+        body: "Dejará de manejar esta unidad y no podrá recibir viajes con ella.",
+        confirm: "Quitar chofer",
+        danger: true,
+      })
+    )
+      await command("unassign", { driver: d.unassign });
+  }
+  else if (d.selfie) {
+    if (await takeSelfie(d.selfie)) {
+      toast("Selfie enviada a revisión");
+      await refresh();
+    }
+  } else if (d.docs) reviewDocuments(d.docs);
+  else if (d.payment) {
     draft.payment = d.payment;
     render();
   } else if (d.fleet) {
@@ -995,6 +1257,9 @@ document.addEventListener("click", async (e) => {
     render();
   } else if (d.role) {
     ui.auth.role = d.role;
+    render();
+  } else if (d.owns) {
+    ui.auth.owns = d.owns === "1";
     render();
   } else if (d.stars) {
     ui.stars = Number(d.stars);
@@ -1080,6 +1345,26 @@ document.addEventListener("submit", async (e) => {
       pick = "pickup";
       if ("Notification" in window && Notification.permission === "default")
         Notification.requestPermission().catch(() => {});
+    }
+  } else if (f.id === "otp") {
+    try {
+      const r = await api("verify/check", { code: d.code });
+      apply(r.state, true);
+      toast("¡Listo! Tu número quedó verificado");
+    } catch (err) {
+      toast(err.message);
+    }
+  } else if (f.id === "link") {
+    if (await command("link-request", { plate: d.plate }))
+      toast("Solicitud enviada al propietario");
+  } else if (f.id === "vehicle-add") {
+    const r = await command("vehicle-add", d);
+    if (r?.vehicle) toast(`Unidad ${r.vehicle.plate} registrada. Sube sus documentos.`);
+  } else if (f.id === "staff") {
+    const r = await command("staff-create", d);
+    if (r?.user) {
+      f.reset();
+      toast(`Operador creado: ${r.user.email}`);
     }
   } else if (f.id === "fleet-search") {
     fleet = { ...fleet, q: d.q, offset: 0 };

@@ -17,8 +17,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - run: gradle -p android assemblePasajeroDebug assembleConductorDebug
+      - run: gradle -p android assemblePasajeroDebug assembleConductorDebug assemblePasajeroRelease assembleConductorRelease
+      - name: Tamaño de las APK
+        run: ls -la android/app/build/outputs/apk/*/*/*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: Cerca-Android-debug
-          path: android/app/build/outputs/apk/*/debug/*.apk
+          name: Cerca-Android
+          path: android/app/build/outputs/apk/*/*/*.apk

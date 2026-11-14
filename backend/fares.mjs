@@ -22,6 +22,7 @@ export const defaultTariff = {
   searchRadiusKm: 6, // radio para ofrecer viajes a conductores
   requestTimeoutSeconds: 300, // búsqueda máxima de conductor
   offerSeconds: 45, // vigencia de cada oferta
+  shiftSelfieHours: 12, // selfie para iniciar jornada (0 = no se pide)
 };
 
 const ranges = {
@@ -42,6 +43,7 @@ const ranges = {
   searchRadiusKm: [0.5, 50],
   requestTimeoutSeconds: [60, 1800],
   offerSeconds: [15, 120],
+  shiftSelfieHours: [0, 72],
 };
 
 export function validateTariff(d) {

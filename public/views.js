@@ -16,6 +16,23 @@ export const CATEGORY = {
   premium: "Premium",
   preferente: "Preferente · accesible",
 };
+export const DOC_LABEL = {
+  selfie: ["Selfie", "Foto de tu rostro con la cámara, sin lentes ni gorra"],
+  ine_front: ["INE (frente)", "Credencial para votar vigente"],
+  ine_back: ["INE (reverso)", ""],
+  license: ["Licencia de conducir", "Vigente, tipo para servicio público"],
+  tarjeton: ["Tarjetón de operador", "Gafete o tarjetón expedido por Movilidad"],
+  circulation: ["Tarjeta de circulación", "De la unidad que vas a manejar"],
+  vehicle: ["Foto de la unidad", "Que se vean las placas y la cromática"],
+  concession: ["Concesión o permiso", "Título de concesión del servicio de taxi"],
+  insurance: ["Póliza de seguro", "Vigente, con cobertura para pasajeros"],
+};
+const DOC_STATUS = {
+  missing: ["Falta", "warn"],
+  pending: ["En revisión", ""],
+  approved: ["Aprobado", "ok"],
+  rejected: ["Rechazado", "warn"],
+};
 const payText = (t) => (t.payment === "card" ? "tarjeta" : "efectivo");
 const OPEN = ["requested", "accepted", "arrived", "active"];
 const ASSIGNED = ["accepted", "arrived", "active"];
@@ -58,10 +75,14 @@ export const TABS = {
     ["seguridad", "Seguridad", "shield"],
     ["cuenta", "Cuenta", "user"],
   ],
+  propietario: [
+    ["inicio", "Unidades", "car"],
+    ["cuenta", "Cuenta", "user"],
+  ],
   admin: [
     ["inicio", "Operación", "pin"],
     ["flota", "Flota", "users"],
-    ["ajustes", "Ajustes", "gear"],
+    ["ajustes", "Ajustes", "gear", "owner"],
     ["alertas", "Alertas", "bell"],
     ["cuenta", "Cuenta", "user"],
   ],
@@ -92,19 +113,33 @@ export function authView(c) {
   if (mode === "register")
     form = `<h2>Crea tu cuenta</h2>
     ${
-      c.pathRole
+      c.pathRole && c.pathRole !== "conductor" && c.pathRole !== "propietario"
         ? ""
-        : `<div class="segmented" role="group" aria-label="Tipo de cuenta"><button type="button" data-role="pasajero" class="${role === "pasajero" ? "active" : ""}">Soy pasajero</button><button type="button" data-role="conductor" class="${role === "conductor" ? "active" : ""}">Soy conductor</button></div>`
+        : `<div class="segmented" role="group" aria-label="Tipo de cuenta">${(c.pathRole ? [] : [["pasajero", "Pasajero"]])
+            .concat([
+              ["conductor", "Chofer"],
+              ["propietario", "Propietario"],
+            ])
+            .map(([id, text]) => `<button type="button" data-role="${id}" class="${role === id ? "active" : ""}">${text}</button>`)
+            .join("")}</div>`
+    }
+    ${
+      role === "conductor"
+        ? `<div class="segmented small-seg" role="group" aria-label="¿La unidad es tuya?"><button type="button" data-owns="1" class="${c.ui.auth.owns ? "active" : ""}">Soy dueño de la unidad</button><button type="button" data-owns="0" class="${c.ui.auth.owns ? "" : "active"}">Manejo la unidad de otra persona</button></div>`
+        : role === "propietario"
+          ? '<p class="muted">Registra tus unidades con sus documentos y acepta a los choferes que las manejan. Si tú también manejas, regístrate como chofer dueño de la unidad.</p>'
+          : ""
     }
     <form id="auth">
       ${field("name", "Nombre completo", 'minlength="2" maxlength="60" required autocomplete="name"', v.name)}
       ${field("phone", "Teléfono celular", 'type="tel" inputmode="tel" minlength="10" maxlength="18" required autocomplete="tel" placeholder="10 dígitos"', v.phone)}
       ${
-        role === "conductor"
-          ? field("plate", "Placas", 'maxlength="15" required placeholder="A-123-BCD" autocapitalize="characters"', v.plate) +
-            field("vehicle", "Vehículo", 'maxlength="100" required placeholder="Marca, modelo, color y año"', v.vehicle) +
-            `<label>Tipo de servicio<select name="category">${Object.entries(CATEGORY).map(([id, text]) => `<option value="${id}" ${v.category === id ? "selected" : ""}>${text}</option>`).join("")}</select></label>`
-          : ""
+        role === "conductor" && c.ui.auth.owns
+          ? vehicleFields(v)
+          : role === "conductor"
+            ? field("plate", "Placas de la unidad que manejas", 'maxlength="15" required placeholder="A-123-BCD" autocapitalize="characters"', v.plate) +
+              '<p class="muted">El propietario debe tener la unidad registrada en Cerca. Le llegará tu solicitud para aceptarte.</p>'
+            : ""
       }
       ${field("email", "Correo electrónico", 'type="email" required autocomplete="username"', v.email)}
       ${field("password", "Contraseña", 'type="password" minlength="10" maxlength="128" required autocomplete="new-password" placeholder="Mínimo 10 caracteres"', v.password)}
@@ -112,7 +147,7 @@ export function authView(c) {
       <button class="primary full">Crear cuenta</button>
       <p class="form-error" id="auth-error" role="alert"></p>
     </form>
-    ${role === "conductor" ? '<p class="muted">La central revisará tus datos antes de activar tu cuenta de conductor.</p>' : ""}
+    ${role === "conductor" ? '<p class="muted">La central revisará tus documentos antes de activar tu cuenta.</p>' : ""}
     <button class="link full" data-auth="login">Ya tengo cuenta</button>`;
   else if (mode === "reset")
     form = `<h2>Recupera tu acceso</h2>
@@ -136,6 +171,36 @@ export function authView(c) {
     ${admin ? "" : '<button class="secondary full" data-auth="register">Crear cuenta nueva</button>'}
     <button class="link full" data-auth="reset">Olvidé mi contraseña</button>`;
   return `<div class="auth"><div class="hero">${c.config.emblem ? '<img class="emblem" src="/escudo-hidalgo.png" alt="Escudo del Estado de Hidalgo" width="62" height="72">' : ""}<span class="eyebrow">${esc(c.config.city)} · taxis de aquí</span><h1>Tu taxi,<br><em>de cerca.</em></h1><p>Precio fijo antes de pedir, conductores aprobados por la central y viaje protegido con PIN.</p></div><section class="card">${form}</section></div>`;
+}
+
+function vehicleFields(v = {}) {
+  return (
+    field("plate", "Placas", 'maxlength="15" required placeholder="A-123-BCD" autocapitalize="characters"', v.plate) +
+    field("vehicle", "Vehículo", 'maxlength="100" required placeholder="Marca, modelo, color y año"', v.vehicle) +
+    `<label>Tipo de servicio<select name="category">${Object.entries(CATEGORY)
+      .map(([id, text]) => `<option value="${id}" ${v.category === id ? "selected" : ""}>${text}</option>`)
+      .join("")}</select></label>` +
+    field("concession", "Número de concesión o permiso (opcional)", 'maxlength="40"', v.concession)
+  );
+}
+
+/* ───────── Verificación del teléfono ───────── */
+
+function verifyPhone(c) {
+  const u = c.state.user,
+    v = c.ui.verify;
+  return `<section class="card sheet verify">
+    <div class="wa-icon">${icon("chat")}</div>
+    <h2>Confirma tu número</h2>
+    <p>Te enviaremos un código por <strong>WhatsApp</strong> al <strong>${esc(phoneText(u.phone))}</strong>. Así protegemos tu cuenta y la central puede comunicarse contigo.</p>
+    ${
+      v.sent
+        ? `<form id="otp"><label>Código de 6 dígitos<input name="code" class="pin-input" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code" placeholder="••••••"></label>${v.demo ? `<p class="notice">Modo de demostración: tu código es <strong>${esc(v.demo)}</strong></p>` : ""}<button class="primary full big">Verificar</button></form>
+           <button class="link full" data-ui="otp-send" ${v.wait > 0 ? "disabled" : ""}>Reenviar código${v.wait > 0 ? ` en <span data-until="${v.until}" data-format="s"></span>` : ""}</button>`
+        : '<button class="primary full big" data-ui="otp-send">Enviar código por WhatsApp</button>'
+    }
+    <button class="link full" data-tab="cuenta">Cambiar mi número</button>
+  </section>`;
 }
 
 /* ───────── Pasajero ───────── */
@@ -317,8 +382,83 @@ function earningsCard(c) {
   }`;
 }
 
+/** Filas de documentos con su estado y botón para subir. */
+function docRows(list, { vehicle = null, readOnly = false } = {}) {
+  return `<div class="docs">${list
+    .map((d) => {
+      const [title, hint] = DOC_LABEL[d.kind],
+        [state, tone] = DOC_STATUS[d.status],
+        needs = d.status === "missing" || d.status === "rejected",
+        target = vehicle ? ` data-vehicle="${esc(vehicle)}"` : "";
+      return `<div class="doc ${d.status}"><div><strong>${title}</strong><span class="badge ${tone}">${state}</span>${d.status === "rejected" && d.note ? `<p class="danger-text">${esc(d.note)}</p>` : hint ? `<p class="muted">${hint}</p>` : ""}</div>${
+        readOnly || d.status === "approved"
+          ? d.status === "approved"
+            ? icon("check")
+            : ""
+          : d.kind === "selfie"
+            ? `<button class="small ${needs ? "primary" : ""}" data-selfie="selfie">${icon("user")} ${d.status === "missing" ? "Tomar" : "Repetir"}</button>`
+            : `<button class="small ${needs ? "primary" : ""}" data-upload="${d.kind}"${target}>${icon("download")} ${d.status === "missing" ? "Subir" : "Cambiar"}</button>`
+      }</div>`;
+    })
+    .join("")}</div>`;
+}
+
+/** Sección de la unidad en el registro del chofer. */
+function unitSection(c) {
+  const v = c.state.verification,
+    car = v.vehicle;
+  if (car) {
+    const pending = car.documents.filter((x) => x.status !== "missing").length;
+    return `<h3>Tu unidad · ${esc(car.plate)} <span class="badge ${car.approved ? "ok" : "warn"}">${car.approved ? "Aprobada" : "Por aprobar"}</span></h3>
+      <p class="muted">${esc(car.model)} · ${CATEGORY[car.category] || "Básico"}${car.mine ? "" : ` · propietario: ${esc(car.owner?.name || "")}`}</p>
+      ${car.mine ? docRows(car.documents, { vehicle: car.id }) : `${docRows(car.documents, { readOnly: true })}<p class="muted">Los documentos de la unidad los sube el propietario (${pending} de ${car.documents.length}).</p><button class="link full" data-ui="leave-unit">Dejar esta unidad</button>`}`;
+  }
+  return `<h3>Tu unidad</h3>
+    ${
+      v.request
+        ? `<div class="notice">Esperando que <strong>${esc(v.request.owner)}</strong> acepte tu solicitud para manejar la unidad <strong>${esc(v.request.plate)}</strong>.</div>`
+        : '<p class="muted">Para recibir viajes necesitas una unidad. Liga la unidad de tu propietario o registra la tuya.</p>'
+    }
+    <form id="link" class="inline"><input name="plate" maxlength="15" required placeholder="Placas de la unidad" aria-label="Placas de la unidad" autocapitalize="characters"><button class="secondary">${v.request ? "Cambiar" : "Solicitar"}</button></form>
+    <details class="add-unit"><summary>Soy dueño: registrar mi unidad</summary><form id="vehicle-add">${vehicleFields()}<button class="primary full">Registrar unidad</button></form></details>`;
+}
+
+function documentsCard(c) {
+  const v = c.state.verification,
+    car = v.vehicle,
+    personal = v.documents.filter((x) => x.status !== "missing").length,
+    approved = c.state.user.approved,
+    title = !approved
+      ? v.missing.length
+        ? "Completa tu registro"
+        : "Estamos revisando tus documentos"
+      : !car
+        ? "Necesitas una unidad"
+        : "Tu unidad está en revisión";
+  return `<section class="card sheet">
+    <span class="badge ${v.missing.length || v.rejected.length || !car ? "warn" : ""}">${approved ? "Chofer aprobado" : v.rejected.length ? "Corrige tus documentos" : v.missing.length ? "Registro incompleto" : "En revisión"}</span>
+    <h2>${title}</h2>
+    <p>${!approved && v.missing.length ? "Sube estos documentos para que la central apruebe tu cuenta. Usa fotos nítidas, con buena luz y sin reflejos." : "La central te avisará aquí mismo cuando todo esté aprobado. Normalmente toma menos de un día hábil."}</p>
+    ${
+      approved
+        ? ""
+        : `<div class="progress"><span style="width:${Math.round((personal / v.documents.length) * 100)}%"></span></div>
+    <p class="muted">Tus documentos: ${personal} de ${v.documents.length}</p>
+    ${docRows(v.documents)}`
+    }
+    ${unitSection(c)}
+    ${c.config.supportPhone ? `<a class="button full" href="tel:${esc(c.config.supportPhone)}">${icon("phone")} Llamar a la central</a>` : ""}
+  </section>`;
+}
+
 function shiftCard(c) {
   const u = c.state.user;
+  const ver = c.state.verification;
+  if (
+    ver &&
+    ((!u.approved && c.config.documents) || !ver.vehicle || !ver.vehicle.approved)
+  )
+    return documentsCard(c);
   if (!u.approved)
     return `<section class="card sheet"><span class="badge warn">Cuenta en revisión</span><h2>Estamos revisando tus datos</h2><p>La central validará tu información y la de tu unidad (${esc(u.plate)}). Te avisaremos aquí mismo cuando puedas empezar a recibir viajes.</p>${c.config.supportPhone ? `<a class="button full" href="tel:${esc(c.config.supportPhone)}">${icon("phone")} Llamar a la central</a>` : ""}</section>`;
   const gps = !c.latest
@@ -397,6 +537,44 @@ function driverHome(c) {
   if (t.status === "requested") return mapSlot() + offerCard(c, t);
   if (t.status === "completed") return driverCollect(c, t);
   return mapSlot() + driverTrip(c, t);
+}
+
+/* ───────── Propietario ───────── */
+
+export function ownerPanel(c, embedded = false) {
+  const o = c.state.owned || { vehicles: [], requests: [] };
+  return `${embedded ? '<h2 class="section-title">Mis unidades y choferes</h2>' : '<h1 class="page-title">Mis unidades</h1>'}
+  ${
+    o.requests.length
+      ? `<section class="card"><h2>Solicitudes de choferes</h2>${o.requests
+          .map(
+            (r) =>
+              `<div class="list-item"><strong>${esc(r.name)}</strong> <span class="rating">${ratingText(r)}</span><p class="muted">Quiere manejar la unidad <strong>${esc(r.plate)}</strong> · ${r.phone ? `<a href="tel:${esc(r.phone)}">${esc(phoneText(r.phone))}</a> · ` : ""}${when(r.created)}</p><div class="actions two"><button class="small" data-link="${r.id}" data-accept="0">Rechazar</button><button class="small primary" data-link="${r.id}" data-accept="1">Aceptar chofer</button></div></div>`,
+          )
+          .join("")}<p class="muted">Al aceptar, el chofer queda a cargo de la unidad. La central revisa sus documentos personales antes de que pueda trabajar.</p></section>`
+      : ""
+  }
+  ${o.vehicles
+    .map((v) => {
+      const done = v.documents.filter((x) => x.status !== "missing").length;
+      return `<section class="card"><div class="topline"><h2>${esc(v.plate)}</h2><span class="badge ${v.approved ? "ok" : "warn"}">${v.approved ? "Aprobada" : v.missing.length ? "Faltan documentos" : "En revisión"}</span></div>
+        <p class="muted">${esc(v.model)} · ${CATEGORY[v.category] || "Básico"}${v.concession ? ` · concesión ${esc(v.concession)}` : ""}</p>
+        <div class="stats two"><div><small>Hoy</small><strong>${money(v.earnings.today.fares)}</strong><span>${v.earnings.today.trips} viaje${v.earnings.today.trips === 1 ? "" : "s"}</span></div><div><small>Últimos 7 días</small><strong>${money(v.earnings.week.fares)}</strong><span>${v.earnings.week.trips} viaje${v.earnings.week.trips === 1 ? "" : "s"}</span></div></div>
+        <h3>Choferes</h3>
+        ${
+          v.drivers
+            .map(
+              (d) =>
+                `<div class="fare-row plain driver-row"><span><strong>${esc(d.name)}</strong>${d.self ? " (tú)" : ""} <span class="rating">${ratingText(d)}</span><br><small>${d.approved ? (d.online ? "En línea" : "Desconectado") : "En revisión por la central"}${d.phone ? ` · <a href="tel:${esc(d.phone)}">${esc(phoneText(d.phone))}</a>` : ""}</small></span>${d.self ? "" : `<button class="small danger" data-unassign="${d.id}" data-name="${esc(d.name)}">Quitar</button>`}</div>`,
+            )
+            .join("") || `<p class="muted">Sin chofer. Comparte las placas <strong>${esc(v.plate)}</strong> con tu chofer para que solicite manejarla.</p>`
+        }
+        <h3>Documentos de la unidad (${done} de ${v.documents.length})</h3>
+        ${docRows(v.documents, { vehicle: v.id })}
+      </section>`;
+    })
+    .join("")}
+  <section class="card"><details class="add-unit" ${o.vehicles.length ? "" : "open"}><summary>${icon("car")} Registrar una unidad</summary><form id="vehicle-add">${vehicleFields()}<button class="primary full">Registrar unidad</button></form></details></section>`;
 }
 
 /* ───────── Actividad ───────── */
@@ -506,6 +684,7 @@ function adminHome(c) {
   return `<h1 class="page-title">Operación</h1>
   <div class="stats"><div><small>Viajes hoy</small><strong>${s.stats.today.trips}</strong><span>${s.stats.cancelledToday} cancelados</span></div><div><small>Ingresos hoy</small><strong>${money(s.stats.today.fares)}</strong><span>Comisión ${money(s.stats.today.commission)}</span></div><div><small>Últimos 7 días</small><strong>${money(s.stats.week.fares)}</strong><span>${s.stats.week.trips} viajes</span></div><div><small>Conductores en línea</small><strong>${online}</strong><span>de ${s.stats.drivers} · ${s.trips.length} viaje${s.trips.length === 1 ? "" : "s"} en curso</span></div></div>
   ${pending ? `<button class="banner" data-tab="flota">${icon("users")} ${pending} conductor${pending === 1 ? "" : "es"} por aprobar</button>` : ""}
+  ${s.stats.vehiclesPending ? `<button class="banner" data-tab="flota">${icon("car")} ${s.stats.vehiclesPending} unidad${s.stats.vehiclesPending === 1 ? "" : "es"} por aprobar</button>` : ""}
   ${s.stats.unpaid ? `<div class="banner alert">${icon("card")} ${s.stats.unpaid} viaje${s.stats.unpaid === 1 ? "" : "s"} con tarjeta sin pagar</div>` : ""}
   ${alerts ? `<button class="banner alert" data-tab="alertas">${icon("bell")} ${alerts} alerta${alerts === 1 ? "" : "s"} sin atender</button>` : ""}
   <div class="grid"><div>${mapSlot()}</div><div>
@@ -517,7 +696,48 @@ function adminHome(c) {
 
 function fleetUser(u) {
   const driver = u.role === "conductor";
-  return `<div class="list-item">${personCard(u, driver ? `${esc(u.vehicle)} · ${esc(u.plate)} · ${CATEGORY[u.category] || "Básico"}` : esc(u.email))}<p class="muted">${u.phone ? `<a href="tel:${esc(u.phone)}">${esc(phoneText(u.phone))}</a>` : "Sin teléfono"}${driver ? ` · ${esc(u.email)}` : ""}</p><div class="badges">${u.blocked ? '<span class="badge warn">Suspendido</span>' : !driver ? "" : u.approved ? `<span class="badge ok">Aprobado</span>${u.online && u.location ? '<span class="badge ok">En línea</span>' : ""}` : '<span class="badge warn">Por aprobar</span>'}</div><div class="actions">${!driver || u.blocked ? "" : `<button class="small ${u.approved ? "" : "primary"}" data-approve="${u.id}" data-value="${!u.approved}">${u.approved ? "Retirar aprobación" : "Aprobar"}</button>`}<button class="small" data-block="${u.id}" data-value="${!u.blocked}">${u.blocked ? "Reactivar cuenta" : "Suspender"}</button><button class="small" data-reset="${u.id}">Código de acceso</button></div></div>`;
+  return `<div class="list-item">${personCard(u, driver ? `${esc(u.vehicle)} · ${esc(u.plate)} · ${CATEGORY[u.category] || "Básico"}` : esc(u.email))}<p class="muted">${u.phone ? `<a href="tel:${esc(u.phone)}">${esc(phoneText(u.phone))}</a>` : "Sin teléfono"}${driver ? ` · ${esc(u.email)}` : ""}</p><div class="badges">${u.blocked ? '<span class="badge warn">Suspendido</span>' : !driver ? "" : u.approved ? `<span class="badge ok">Aprobado</span>${u.online && u.location ? '<span class="badge ok">En línea</span>' : ""}` : '<span class="badge warn">Por aprobar</span>'}</div><div class="actions">${!driver || u.blocked ? "" : `<button class="small ${u.approved ? "" : "primary"}" data-approve="${u.id}" data-value="${!u.approved}">${u.approved ? "Retirar aprobación" : "Aprobar"}</button>`}<button class="small" data-block="${u.id}" data-value="${!u.blocked}">${u.blocked ? "Reactivar cuenta" : "Suspender"}</button><button class="small" data-reset="${u.id}">Código de acceso</button>${driver ? `<button class="small ${u.docs?.rejected ? "danger" : ""}" data-docs="${u.id}">Documentos ${u.docs ? `${u.docs.uploaded}/${u.docs.required}` : ""}</button>` : ""}${u.unit && u.approved && !u.unit.approved ? `<button class="small primary" data-unit="${u.unit.id}">Revisar unidad ${esc(u.unit.plate)}</button>` : ""}</div>${
+    driver && !u.unit
+      ? `<p class="muted">${u.request ? `Sin unidad · solicitó la ${esc(u.request.plate)} a ${esc(u.request.owner)}` : "Sin unidad asignada"}</p>`
+      : driver && !u.unit.mine
+        ? `<p class="muted">Maneja la unidad de ${esc(u.unit.owner || "")}</p>`
+        : ""
+  }${
+    u.role === "propietario"
+      ? `<div class="badges">${(u.vehicles || []).map((v) => `<button class="small ${v.approved ? "" : "primary"}" data-unit="${v.id}">${esc(v.plate)} · ${v.approved ? "aprobada" : "por aprobar"}</button>`).join("") || '<span class="muted">Sin unidades registradas</span>'}</div>`
+      : ""
+  }</div>`;
+}
+
+/** Contenido del diálogo de revisión de documentos (central). */
+/** Revisión de una unidad (central). */
+export function unitReview(v) {
+  return `<p class="muted">${esc(v.model)} · ${CATEGORY[v.category] || "Básico"}${v.concession ? ` · concesión ${esc(v.concession)}` : ""} · propietario: ${esc(v.owner?.name || "")}${v.owner?.phone ? ` (${esc(phoneText(v.owner.phone))})` : ""}</p>
+  ${docFigures(v.documents)}
+  <p class="muted">Choferes: ${v.drivers.map((d) => esc(d.name)).join(", ") || "ninguno"}. Verifica que la tarjeta de circulación y la concesión correspondan a las placas, y la vigencia de la póliza.</p>`;
+}
+
+function docFigures(list) {
+  return `<div class="review">${list
+    .map((d) => {
+      const [title] = DOC_LABEL[d.kind],
+        [state, tone] = DOC_STATUS[d.status];
+      return `<figure><figcaption><strong>${title}</strong> <span class="badge ${tone}">${state}</span></figcaption>${
+        d.id
+          ? `${d.mime === "application/pdf" ? `<button class="small" data-doc-open="${d.id}">Abrir PDF</button>` : `<img data-doc-src="${d.id}" alt="${title}">`}${d.note ? `<p class="danger-text">${esc(d.note)}</p>` : ""}${d.status !== "rejected" ? `<button class="small danger" data-doc-reject="${d.id}">Rechazar</button>` : ""}`
+          : '<p class="muted">Sin subir</p>'
+      }</figure>`;
+    })
+    .join("")}</div>`;
+}
+
+export function reviewView(r) {
+  return `<p class="muted">${esc(r.user.name)} · ${esc(phoneText(r.user.phone))}</p>
+  <h3>Documentos personales</h3>
+  ${docFigures(r.documents)}
+  ${r.shifts.length ? `<h3>Selfies de inicio de jornada</h3><div class="review shifts">${r.shifts.map((x) => `<figure><img data-doc-src="${x.id}" alt="Selfie de jornada"><figcaption class="muted">${when(x.created)}</figcaption></figure>`).join("")}</div>` : ""}
+  ${r.vehicle ? `<h3>Unidad ${esc(r.vehicle.plate)} <span class="badge ${r.vehicle.approved ? "ok" : "warn"}">${r.vehicle.approved ? "Aprobada" : "Por aprobar"}</span></h3>${r.vehicle.mine ? "" : `<p class="muted">Propietario: ${esc(r.vehicle.owner?.name || "")}</p>`}${docFigures(r.vehicle.documents)}` : `<p class="notice">Sin unidad asignada${r.request ? `: solicitó la ${esc(r.request.plate)}` : ""}. Puedes aprobar sus documentos; podrá trabajar cuando tenga una unidad aprobada.</p>`}
+  <p class="muted">Compara la selfie con la foto de la INE y verifica la vigencia de la licencia, el tarjetón y los documentos de la unidad antes de aprobar.</p>`;
 }
 
 function fleet(c) {
@@ -550,7 +770,7 @@ function fleet(c) {
     }`;
   }
   return `<h1 class="page-title">Flota y usuarios</h1>
-  <div class="segmented" role="group" aria-label="Sección">${tab("conductor", `Conductores (${s.stats.drivers})`)}${tab("pasajero", `Pasajeros (${s.stats.passengers})`)}${tab("saldos", "Saldos")}</div>
+  <div class="segmented" role="group" aria-label="Sección">${tab("conductor", `Choferes (${s.stats.drivers})`)}${tab("propietario", `Propietarios (${s.stats.owners})`)}${tab("pasajero", `Pasajeros (${s.stats.passengers})`)}${s.user.operator ? "" : tab("saldos", "Saldos")}</div>
   <section class="card narrow-card">${body}</section>`;
 }
 
@@ -571,12 +791,16 @@ const TARIFF_FIELDS = [
   ["searchRadiusKm", "Radio de búsqueda de conductores (km)", "0.5"],
   ["requestTimeoutSeconds", "Búsqueda máxima de conductor (s)", "1"],
   ["offerSeconds", "Vigencia de cada oferta (s)", "1"],
+  ["shiftSelfieHours", "Selfie para iniciar jornada cada (horas, 0 = no)", "1"],
   ["roadFactor", "Factor de calles sobre línea recta", "0.05"],
 ];
 
 function settings(c) {
   const s = c.state;
   return `<h1 class="page-title">Ajustes</h1>
+  <section class="card"><h2>Operadores de la central</h2><p class="muted">Cuentas para el personal que atiende la operación: monitorean viajes, aprueban conductores, revisan documentos y atienden alertas. No pueden cambiar tarifas, reglas ni liquidaciones.</p>
+    <form id="staff" class="form-grid">${field("name", "Nombre", 'required minlength="2" maxlength="60"')}${field("email", "Correo", 'type="email" required')}${field("phone", "Teléfono", 'type="tel" maxlength="18"')}${field("password", "Contraseña inicial", 'type="password" required minlength="10" maxlength="128" autocomplete="new-password"')}<button class="secondary full">Crear operador</button></form>
+  </section>
   <div class="grid"><section class="card"><h2>Tarifas y reglas del servicio</h2><p class="muted">Se aplican a los viajes que se pidan a partir de ahora. Verifica que coincidan con la tarifa autorizada.</p>
     <form id="tariff" class="form-grid">${TARIFF_FIELDS.map(([name, text, step]) => field(name, text, `type="number" step="${step}" inputmode="decimal" required`, s.tariff[name])).join("")}<button class="primary full">Guardar tarifas</button></form>
   </section>
@@ -618,12 +842,21 @@ function alerts(c) {
 
 export function mainView(c) {
   const role = c.state.user.role;
+  if (role === "propietario" && c.state.user.phoneVerified && c.tab === "inicio")
+    return ownerPanel(c);
+  if (!c.state.user.phoneVerified && c.tab !== "cuenta") return verifyPhone(c);
   if (c.tab === "actividad") return activity(c);
   if (c.tab === "seguridad") return security(c);
-  if (c.tab === "cuenta") return account(c);
+  if (c.tab === "cuenta")
+    return (
+      account(c) +
+      (role === "conductor" && c.state.owned?.vehicles.length > 0
+        ? ownerPanel(c, true)
+        : "")
+    );
   if (role === "admin") {
     if (c.tab === "flota") return fleet(c);
-    if (c.tab === "ajustes") return settings(c);
+    if (c.tab === "ajustes" && !c.state.user.operator) return settings(c);
     if (c.tab === "alertas") return alerts(c);
     return adminHome(c);
   }
@@ -635,6 +868,7 @@ export function navigation(c) {
     c.state.user.role === "admin" &&
     c.state.events.some((e) => !e.resolved);
   return TABS[c.state.user.role]
+    .filter((t) => !(t[3] === "owner" && c.state.user.operator))
     .map(
       ([id, text, name]) =>
         `<button data-tab="${id}" class="${c.tab === id ? "active" : ""}" ${c.tab === id ? 'aria-current="page"' : ""}>${icon(name)}<span>${text}</span>${id === "alertas" && alertsPending ? '<i class="dot-alert"></i>' : ""}</button>`,

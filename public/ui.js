@@ -146,3 +146,83 @@ export function systemNotice(title, body) {
       new Notification(title, { body, icon: "/icon-192.png", tag: "cerca" });
   } catch {}
 }
+
+/** Reduce una foto a máximo 1600 px en JPEG; los PDF pasan sin cambios. */
+export async function shrink(file, max = 1600) {
+  if (file.type === "application/pdf") return file;
+  if (!file.type.startsWith("image/")) throw Error("Elige una foto o un PDF");
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) throw Error("No pudimos leer la imagen. Intenta con otra foto.");
+  const scale = Math.min(1, max / Math.max(bitmap.width, bitmap.height)),
+    canvas = document.createElement("canvas");
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.85));
+}
+
+/**
+ * Toma una selfie con la cámara frontal en vivo (no desde la galería).
+ * Devuelve un Blob JPEG o null si la persona cancela.
+ */
+export function captureSelfie(title = "Tómate una selfie") {
+  const dialog = $("#dialog");
+  dialog.innerHTML = `<h2>${esc(title)}</h2><p class="muted">Mira de frente a la cámara, con buena luz y sin lentes oscuros ni gorra.</p><div class="camera"><video playsinline autoplay muted></video><div class="face-guide"></div></div><p class="form-error" id="camera-error"></p><div class="dialog-actions"><button type="button" data-cam="cancel">Cancelar</button><button type="button" class="primary" data-cam="shot" disabled>Tomar foto</button></div>`;
+  const video = $("video", dialog),
+    shot = $("[data-cam=shot]", dialog);
+  let stream = null;
+  return new Promise((resolve) => {
+    const done = (value) => {
+      stream?.getTracks().forEach((t) => t.stop());
+      dialog.onclick = dialog.oncancel = null;
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+    dialog.oncancel = (e) => {
+      e.preventDefault();
+      done(null);
+    };
+    dialog.onclick = (e) => {
+      const b = e.target.closest("[data-cam]");
+      if (!b) return;
+      if (b.dataset.cam === "cancel") return done(null);
+      const canvas = document.createElement("canvas"),
+        side = Math.min(video.videoWidth, video.videoHeight, 1080);
+      canvas.width = canvas.height = side;
+      canvas
+        .getContext("2d")
+        .drawImage(
+          video,
+          (video.videoWidth - side) / 2,
+          (video.videoHeight - side) / 2,
+          side,
+          side,
+          0,
+          0,
+          side,
+          side,
+        );
+      canvas.toBlob((blob) => done(blob), "image/jpeg", 0.88);
+    };
+    dialog.showModal();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      $("#camera-error").textContent =
+        "Tu dispositivo no permite usar la cámara desde la app.";
+      return;
+    }
+    navigator.mediaDevices
+      .getUserMedia({
+        video: { facingMode: "user", width: { ideal: 1280 } },
+        audio: false,
+      })
+      .then((s) => {
+        stream = s;
+        video.srcObject = s;
+        video.onloadedmetadata = () => (shot.disabled = false);
+      })
+      .catch(() => {
+        $("#camera-error").textContent =
+          "Activa el permiso de cámara para tomar la selfie.";
+      });
+  });
+}

@@ -6,6 +6,7 @@ import { join, relative, sep } from "node:path";
 import { service, fail, point } from "./backend/service.mjs";
 import { places } from "./backend/places.mjs";
 import { payments } from "./backend/payments.mjs";
+import { whatsapp } from "./backend/whatsapp.mjs";
 
 export const VERSION = "1.0.0";
 const PUBLIC = fileURLToPath(new URL("./public/", import.meta.url));
@@ -23,6 +24,7 @@ const PAGES = {
   "/pasajero": "index.html",
   "/conductor": "index.html",
   "/central": "index.html",
+  "/propietario": "index.html",
   "/terminos": "terminos.html",
   "/privacidad": "privacidad.html",
   "/pago": "pago.html",
@@ -74,9 +76,26 @@ export function createApp({
     supportEmail: env.SUPPORT_EMAIL || "",
     legalName: env.LEGAL_NAME || "",
   };
+  const demo = env.NODE_ENV !== "production";
+  const wa = whatsapp({
+    token: env.WHATSAPP_TOKEN || "",
+    phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID || "",
+    template: env.WHATSAPP_TEMPLATE || "codigo_verificacion",
+    language: env.WHATSAPP_LANGUAGE || "es_MX",
+    apiUrl: (env.WHATSAPP_API_URL || "https://graph.facebook.com/v21.0").replace(
+      /\/+$/,
+      "",
+    ),
+    // En demostración el código se muestra en pantalla: nunca en producción.
+    demo: env.VERIFY_DEMO === "1" && demo,
+    fetchImpl,
+  });
   const store = service(database, {
       now,
       timeZone: env.TIME_ZONE || "America/Mexico_City",
+      requirePhone: !!wa.mode,
+      requireDocuments: env.REQUIRE_DOCUMENTS !== "0",
+      files: env.DOCUMENTS_PATH || null,
     }),
     geo = places({
       geocoderUrl: (
@@ -95,7 +114,7 @@ export function createApp({
       ),
       publicOrigin: env.PUBLIC_ORIGIN || "",
       // El modo demostración simula pagos aprobados: nunca en producción.
-      demo: env.PAYMENTS_DEMO === "1" && env.NODE_ENV !== "production",
+      demo: env.PAYMENTS_DEMO === "1" && demo,
       fetchImpl,
     }),
     buckets = new Map(),
@@ -104,6 +123,8 @@ export function createApp({
   settings.search = geo.enabled.search;
   settings.card = pay.mode; // "live", "demo" o "" (solo efectivo)
   settings.emblem = env.STATE_EMBLEM !== "0";
+  settings.verify = wa.mode; // "live", "demo" o "" (sin verificación)
+  settings.documents = env.REQUIRE_DOCUMENTS !== "0";
 
   // Archivos estáticos: lista cerrada leída al arrancar (sin rutas del cliente).
   const files = new Map();
@@ -183,6 +204,16 @@ export function createApp({
     if (buckets.size > 10000)
       for (const [k, v] of buckets) if (v.until < at) buckets.delete(k);
   }
+  async function raw(req, max) {
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > max) throw fail(413, "El archivo pesa más de 8 MB");
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
   async function body(req) {
     let size = 0;
     const chunks = [];
@@ -202,13 +233,14 @@ export function createApp({
   async function api(req, res, url, send) {
     const path = url.pathname,
       method = req.method,
-      kind = /\/(login|register|reset)$/.test(path)
+      kind = /\/(login|register|reset|verify\/check)$/.test(path)
         ? "auth"
         : /\/(places|reverse)$/.test(path)
           ? "places"
           : "api";
     limit(clientIp(req), kind === "auth" ? "auth" : "ip");
-    const d = method === "POST" ? await body(req) : {};
+    const upload = path === "/api/documents" && method === "POST";
+    const d = method === "POST" && !upload ? await body(req) : {};
     if (path === "/api/register" && method === "POST")
       return send(201, store.register(d));
     if (path === "/api/login" && method === "POST")
@@ -241,6 +273,46 @@ export function createApp({
     limit(user.id, kind);
     if (path === "/api/state" && method === "GET")
       return send(200, store.snapshot(user.id, LITE));
+    if (upload) {
+      const data = await raw(req, 8 * 1024 * 1024),
+        mime = String(req.headers["content-type"] || "").split(";")[0].trim();
+      return send(
+        201,
+        store.upload(
+          user.id,
+          url.searchParams.get("kind"),
+          mime,
+          data,
+          url.searchParams.get("vehicle"),
+        ),
+      );
+    }
+    if (path.startsWith("/api/documents/") && method === "GET") {
+      const file = store.readDocument(user.id, path.slice(15));
+      res.writeHead(200, {
+        "Content-Type": file.mime,
+        "Content-Length": file.data.length,
+        "Cache-Control": "private, no-store",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": "inline",
+      });
+      return res.end(file.data);
+    }
+    if (path === "/api/verify/send" && method === "POST") {
+      if (!wa.mode) throw fail(400, "La verificación no está disponible");
+      const { code, phone } = store.otpIssue(user.id);
+      try {
+        await wa.sendCode(phone, code);
+      } catch (e) {
+        log({ level: "error", path, error: String(e) });
+        throw fail(502, "No pudimos enviar el WhatsApp. Intenta de nuevo.");
+      }
+      return send(200, { ok: true, ...(wa.mode === "demo" ? { code } : {}) });
+    }
+    if (path === "/api/verify/check" && method === "POST") {
+      store.otpCheck(user.id, d.code);
+      return send(200, { state: store.snapshot(user.id, LITE) });
+    }
     if (path === "/api/history" && method === "GET")
       return send(200, { history: store.history(user.id) });
     if (path === "/api/pay" && method === "POST") {
@@ -316,8 +388,18 @@ export function createApp({
           }),
         ),
       });
+    const isStaff = ["admin", "operador"].includes(user.role);
+    if (path === "/api/admin/documents" && method === "GET")
+      return send(
+        200,
+        store.reviewDocuments(
+          user.id,
+          url.searchParams.get("user"),
+          url.searchParams.get("vehicle"),
+        ),
+      );
     if (path === "/api/admin/users" && method === "GET") {
-      if (user.role !== "admin") throw fail(403, "Solo central");
+      if (!isStaff) throw fail(403, "Solo central");
       return send(
         200,
         store.users({
@@ -329,11 +411,11 @@ export function createApp({
       );
     }
     if (path === "/api/admin/balances" && method === "GET") {
-      if (user.role !== "admin") throw fail(403, "Solo central");
+      if (user.role !== "admin") throw fail(403, "Solo la administración");
       return send(200, { balances: store.balances() });
     }
     if (path === "/api/admin/trips.csv" && method === "GET") {
-      if (user.role !== "admin") throw fail(403, "Solo central");
+      if (!isStaff) throw fail(403, "Solo central");
       const from = Number(url.searchParams.get("from")) || 0,
         to = Number(url.searchParams.get("to")) || Number.MAX_SAFE_INTEGER;
       res.writeHead(200, {
@@ -352,7 +434,7 @@ export function createApp({
     res.setHeader("X-Frame-Options", "DENY");
     res.setHeader(
       "Permissions-Policy",
-      "geolocation=(self), camera=(), microphone=(), payment=()",
+      "geolocation=(self), camera=(self), microphone=(), payment=()",
     );
     if (secure)
       res.setHeader(

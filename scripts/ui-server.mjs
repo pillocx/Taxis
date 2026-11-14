@@ -32,6 +32,7 @@ const app = createApp({
     MAP_TILE_URL: process.env.MAP_TILE_URL ?? "",
     SUPPORT_PHONE: "7710000000",
     PAYMENTS_DEMO: "1", // pagos con tarjeta simulados
+    VERIFY_DEMO: "1", // código de WhatsApp mostrado en pantalla
   },
 });
 app.store.register(

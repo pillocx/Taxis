@@ -7,8 +7,16 @@ import {
   createHash,
   randomInt,
 } from "node:crypto";
-import { mkdirSync, chmodSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  mkdirSync,
+  chmodSync,
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { fail, point, distance, inside, edgeDistance } from "./geo.mjs";
 import { defaultTariff, validateTariff, quote, dayStart } from "./fares.mjs";
 
@@ -26,6 +34,33 @@ const round2 = (x) => Math.round(x * 100) / 100;
 const OPEN = ["requested", "accepted", "arrived", "active"];
 const ASSIGNED = ["accepted", "arrived", "active"];
 const CATEGORIES = ["basico", "plus", "premium", "preferente"];
+const STAFF = ["admin", "operador"];
+const staff = (u) => !!u && STAFF.includes(u.role);
+// Documentos del conductor. «selfie» se toma con la cámara en vivo.
+// Documentos personales del chofer. «selfie» se toma con la cámara en vivo.
+export const DRIVER_DOCUMENTS = [
+  "selfie",
+  "ine_front",
+  "ine_back",
+  "license",
+  "tarjeton",
+];
+// Documentos de la unidad; los sube su propietario.
+export const VEHICLE_DOCUMENTS = [
+  "circulation",
+  "concession",
+  "insurance",
+  "vehicle",
+];
+const DOCUMENT_KINDS = [...DRIVER_DOCUMENTS, ...VEHICLE_DOCUMENTS, "shift"];
+const PLATE = /^[A-Z0-9 -]{4,15}$/;
+const MIME = {
+  "image/jpeg": [0xff, 0xd8, 0xff],
+  "image/png": [0x89, 0x50, 0x4e, 0x47],
+  "image/webp": [0x52, 0x49, 0x46, 0x46],
+  "application/pdf": [0x25, 0x50, 0x44, 0x46],
+};
+const OTP_MS = 10 * 60000;
 const inList = (list) => list.map((x) => `'${x}'`).join(",");
 
 const SESSION_MS = 30 * 86400000;
@@ -37,11 +72,26 @@ const RATING_MS = 24 * 3600000; // el pasajero califica
 
 export function service(
   filename = ":memory:",
-  { now = Date.now, timeZone = "America/Mexico_City" } = {},
+  {
+    now = Date.now,
+    timeZone = "America/Mexico_City",
+    // Exigir teléfono verificado (solo si hay forma de enviar el código).
+    requirePhone = false,
+    // Exigir los documentos del conductor antes de aprobarlo.
+    requireDocuments = false,
+    files = null, // carpeta de documentos
+  } = {},
 ) {
   if (filename !== ":memory:")
     mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(filename);
+  const folder =
+    files ||
+    (filename === ":memory:"
+      ? mkdtempSync(join(tmpdir(), "cerca-docs-"))
+      : join(dirname(filename), "documentos"));
+  const temporary = !files && filename === ":memory:";
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
   if (filename !== ":memory:") {
     chmodSync(filename, 0o600);
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
@@ -58,7 +108,7 @@ export function service(
  INSERT OR IGNORE INTO policy VALUES(1,'{"enforcePickup":false,"graceSeconds":20,"maxAccuracy":50,"margin":15}');`);
   function migrate() {
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    if (version >= 3) return;
+    if (version >= 4) return;
     const add = (table, column, type) => {
       const has = db.prepare(`PRAGMA table_info(${table})`)
         .all()
@@ -103,12 +153,56 @@ export function service(
     add("trips", "method", "TEXT DEFAULT 'cash'");
     add("trips", "paid", "INTEGER");
     add("users", "category", "TEXT");
+    add("users", "phone_verified", "INTEGER DEFAULT 0");
+    add("users", "otp_hash", "TEXT");
+    add("users", "otp_expires", "INTEGER");
+    add("users", "otp_tries", "INTEGER DEFAULT 0");
+    add("users", "otp_sent", "INTEGER");
+    add("users", "otp_day", "TEXT");
+    add("users", "otp_count", "INTEGER DEFAULT 0");
     db.exec(`UPDATE trips SET method='cash' WHERE method IS NULL;
+ CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY,user TEXT REFERENCES users(id),kind TEXT,mime TEXT,size INTEGER,sha TEXT,status TEXT,note TEXT,created INTEGER,reviewed INTEGER);
+ CREATE INDEX IF NOT EXISTS documents_user ON documents(user,kind,created);
  CREATE TABLE IF NOT EXISTS payouts(id TEXT PRIMARY KEY,driver TEXT REFERENCES users(id),amount REAL NOT NULL,note TEXT,created INTEGER);
  CREATE INDEX IF NOT EXISTS payouts_driver ON payouts(driver);
  CREATE INDEX IF NOT EXISTS trips_finished ON trips(status,finished);
  CREATE INDEX IF NOT EXISTS users_role ON users(role,deleted,created);
  PRAGMA user_version=3`);
+    // Versión 4: unidades con propietario y choferes ligados a ellas.
+    add("users", "vehicle_id", "TEXT");
+    add("documents", "vehicle", "TEXT");
+    add("trips", "vehicle", "TEXT");
+    db.exec(`CREATE TABLE IF NOT EXISTS vehicles(id TEXT PRIMARY KEY,owner TEXT REFERENCES users(id),plate TEXT UNIQUE NOT NULL,model TEXT,category TEXT,concession TEXT,approved INTEGER DEFAULT 0,created INTEGER);
+ CREATE TABLE IF NOT EXISTS links(id TEXT PRIMARY KEY,driver TEXT REFERENCES users(id),vehicle TEXT REFERENCES vehicles(id),status TEXT,created INTEGER,responded INTEGER);
+ CREATE INDEX IF NOT EXISTS vehicles_owner ON vehicles(owner);
+ CREATE INDEX IF NOT EXISTS links_vehicle ON links(vehicle,status);
+ CREATE INDEX IF NOT EXISTS links_driver ON links(driver,status);
+ CREATE INDEX IF NOT EXISTS documents_vehicle ON documents(vehicle,kind);
+ CREATE INDEX IF NOT EXISTS trips_vehicle ON trips(vehicle,status,finished);`);
+    // Conductores anteriores: su unidad queda registrada a su nombre.
+    for (const u of db
+      .prepare(
+        "SELECT * FROM users WHERE role='conductor' AND vehicle_id IS NULL AND plate IS NOT NULL",
+      )
+      .all()) {
+      const taken = db.prepare("SELECT id FROM vehicles WHERE plate=?").get(u.plate);
+      const vid = taken ? taken.id : randomUUID();
+      if (!taken)
+        db.prepare("INSERT INTO vehicles VALUES(?,?,?,?,?,NULL,?,?)").run(
+          vid,
+          u.id,
+          u.plate,
+          u.vehicle,
+          u.category || "basico",
+          u.approved ? 1 : 0,
+          u.created || Date.now(),
+        );
+      db.prepare("UPDATE users SET vehicle_id=? WHERE id=?").run(vid, u.id);
+      db.prepare(
+        "UPDATE documents SET vehicle=? WHERE user=? AND kind IN ('circulation','vehicle')",
+      ).run(vid, u.id);
+    }
+    db.exec("PRAGMA user_version=4");
   }
 
   // Sentencias preparadas una sola vez: cada consulta se repite miles de veces.
@@ -136,6 +230,7 @@ export function service(
     plate: u.plate,
     vehicle: u.vehicle,
     category: u.category || (u.role === "conductor" ? "basico" : null),
+    phoneVerified: !!u.phone_verified || !requirePhone || staff(u),
     approved: !!u.approved,
     online: !!u.online,
     blocked: !!u.blocked,
@@ -155,7 +250,11 @@ export function service(
     (memo.zones ??= q("SELECT payload FROM zones")
       .all()
       .map((x) => parse(x.payload)));
+  // Transacción reentrante: una operación anidada se une a la exterior.
+  let depth = 0;
   const transaction = (fn) => {
+    if (depth) return fn();
+    depth++;
     db.exec("BEGIN IMMEDIATE");
     try {
       const x = fn();
@@ -164,6 +263,8 @@ export function service(
     } catch (e) {
       db.exec("ROLLBACK");
       throw e;
+    } finally {
+      depth--;
     }
   };
   function event(owner, kind, payload) {
@@ -211,12 +312,15 @@ export function service(
   }
 
   function register(d, admin = false) {
+    return transaction(() => createAccount(d, admin));
+  }
+  function createAccount(d, admin) {
     d = d && typeof d === "object" ? d : {};
     const email = clean(d.email, 254).toLowerCase(),
       name = clean(d.name, 60),
       phone = phoneOf(d.phone),
       role = d.role;
-    if (!(admin ? ["admin"] : ["pasajero", "conductor"]).includes(role))
+    if (!(admin ? STAFF : ["pasajero", "conductor", "propietario"]).includes(role))
       throw fail(400, "Tipo de cuenta inválido");
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
       throw fail(400, "Escribe un correo válido");
@@ -231,24 +335,25 @@ export function service(
           "Debes aceptar los términos y el aviso de privacidad",
         );
     }
-    const plate = role === "conductor" ? clean(d.plate, 15).toUpperCase() : null,
-      vehicle = role === "conductor" ? clean(d.vehicle, 100) : null;
-    if (
-      role === "conductor" &&
-      (!/^[A-Z0-9 -]{4,15}$/.test(plate) || vehicle.length < 3)
-    )
-      throw fail(400, "Completa placas y vehículo");
-    const category =
-      role !== "conductor"
-        ? null
-        : CATEGORIES.includes(d.category)
-          ? d.category
-          : "basico";
+    // Un conductor es dueño de su unidad, salvo que diga lo contrario.
+    const ownsVehicle = role === "conductor" && d.owner !== false,
+      plate = role === "conductor" ? clean(d.plate, 15).toUpperCase() : null;
+    let target = null;
+    if (ownsVehicle) vehicleData(d);
+    else if (role === "conductor") {
+      if (!PLATE.test(plate)) throw fail(400, "Escribe las placas de la unidad");
+      target = q("SELECT * FROM vehicles WHERE plate=?").get(plate);
+      if (!target)
+        throw fail(
+          404,
+          "Esa unidad aún no está registrada. Pide al propietario que la registre primero.",
+        );
+    }
     const salt = randomBytes(16).toString("hex"),
       id = randomUUID();
     try {
       q(
-        "INSERT INTO users(id,email,name,role,salt,password,plate,vehicle,approved,phone,created,terms,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO users(id,email,name,role,salt,password,approved,phone,created,terms) VALUES(?,?,?,?,?,?,?,?,?,?)",
       ).run(
         id,
         email,
@@ -256,20 +361,160 @@ export function service(
         role,
         salt,
         password(secret, salt),
-        plate,
-        vehicle,
         role === "conductor" ? 0 : 1,
         phone || null,
         now(),
         admin ? null : now(),
-        category,
       );
     } catch (e) {
       if (e.message.includes("UNIQUE"))
         throw fail(409, "El correo ya está registrado");
       throw e;
     }
+    if (ownsVehicle) assign(id, addVehicle(id, d).id);
+    if (target) requestLink(id, target);
     return safe(user(id));
+  }
+
+  /* ───── Unidades y choferes ───── */
+
+  function vehicleData(d) {
+    const v = {
+      plate: clean(d.plate, 15).toUpperCase(),
+      model: clean(d.vehicle ?? d.model, 100),
+      category: CATEGORIES.includes(d.category) ? d.category : "basico",
+      concession: clean(d.concession, 40) || null,
+    };
+    if (!PLATE.test(v.plate) || v.model.length < 3)
+      throw fail(400, "Completa placas y vehículo");
+    if (q("SELECT id FROM vehicles WHERE plate=?").get(v.plate))
+      throw fail(409, "Esas placas ya están registradas");
+    return v;
+  }
+  function addVehicle(ownerId, d) {
+    const v = vehicleData(d),
+      id = randomUUID();
+    try {
+      q("INSERT INTO vehicles VALUES(?,?,?,?,?,?,0,?)").run(
+        id,
+        ownerId,
+        v.plate,
+        v.model,
+        v.category,
+        v.concession,
+        now(),
+      );
+    } catch (e) {
+      if (e.message.includes("UNIQUE"))
+        throw fail(409, "Esas placas ya están registradas");
+      throw e;
+    }
+    return { id, ...v };
+  }
+  const vehicleRow = (id) =>
+    id ? q("SELECT * FROM vehicles WHERE id=?").get(id) : null;
+
+  /** Asigna (o retira) la unidad que maneja un chofer. */
+  function assign(driverId, vehicleId) {
+    if (
+      q(
+        `SELECT id FROM trips WHERE driver=? AND status IN (${inList(ASSIGNED)})`,
+      ).get(driverId)
+    )
+      throw fail(409, "El chofer tiene un viaje en curso; inténtalo al terminar");
+    const v = vehicleRow(vehicleId);
+    q(
+      "UPDATE users SET vehicle_id=?,plate=?,vehicle=?,category=?,online=CASE WHEN ? IS NULL THEN 0 ELSE online END WHERE id=?",
+    ).run(
+      v?.id ?? null,
+      v?.plate ?? null,
+      v?.model ?? null,
+      v?.category ?? null,
+      v?.id ?? null,
+      driverId,
+    );
+  }
+  function requestLink(driverId, v) {
+    if (v.owner === driverId) return assign(driverId, v.id);
+    q(
+      "UPDATE links SET status='cancelled' WHERE driver=? AND status='pending'",
+    ).run(driverId);
+    q("INSERT INTO links VALUES(?,?,?,'pending',?,NULL)").run(
+      randomUUID(),
+      driverId,
+      v.id,
+      now(),
+    );
+  }
+  const vehicleDocs = (vid) => {
+    const latest = new Map();
+    for (const doc of q(
+      "SELECT id,kind,mime,size,status,note,created,reviewed FROM documents WHERE vehicle=? AND status<>'replaced' ORDER BY created",
+    ).all(vid))
+      latest.set(doc.kind, doc);
+    return latest;
+  };
+  /** Estado de una unidad: documentos, lo que falta y quién la maneja. */
+  function vehicleView(v, withDrivers = false) {
+    const docs = vehicleDocs(v.id),
+      owner = user(v.owner);
+    const view = {
+      id: v.id,
+      plate: v.plate,
+      model: v.model,
+      category: v.category,
+      concession: v.concession,
+      approved: !!v.approved,
+      owner: owner ? { id: owner.id, name: owner.name, phone: owner.phone } : null,
+      documents: VEHICLE_DOCUMENTS.map(
+        (kind) => docs.get(kind) || { kind, status: "missing" },
+      ),
+      missing: VEHICLE_DOCUMENTS.filter((k) => !docs.has(k)),
+      rejected: VEHICLE_DOCUMENTS.filter((k) => docs.get(k)?.status === "rejected"),
+    };
+    if (withDrivers) {
+      const today = dayStart(now(), timeZone);
+      view.drivers = q(
+        "SELECT * FROM users WHERE vehicle_id=? AND deleted=0",
+      )
+        .all(v.id)
+        .map((x) => ({
+          id: x.id,
+          name: x.name,
+          phone: x.phone,
+          rating: rating(x),
+          approved: !!x.approved,
+          online: !!x.online,
+          self: x.id === v.owner,
+        }));
+      view.earnings = {
+        today: totals("vehicle=? AND finished>=?", v.id, today),
+        week: totals("vehicle=? AND finished>=?", v.id, today - 6 * 86400000),
+      };
+    }
+    return view;
+  }
+  /** Panel del propietario: sus unidades y las solicitudes de choferes. */
+  function ownerPanel(ownerId) {
+    const vehicles = q(
+      "SELECT * FROM vehicles WHERE owner=? ORDER BY created",
+    ).all(ownerId);
+    if (!vehicles.length) return { vehicles: [], requests: [] };
+    return {
+      vehicles: vehicles.map((v) => vehicleView(v, true)),
+      requests: q(
+        "SELECT l.id,l.created,v.plate,u.name,u.phone,u.rating_sum,u.rating_count FROM links l JOIN vehicles v ON v.id=l.vehicle JOIN users u ON u.id=l.driver WHERE v.owner=? AND l.status='pending' AND u.deleted=0 ORDER BY l.created",
+      )
+        .all(ownerId)
+        .map((r) => ({
+          id: r.id,
+          created: r.created,
+          plate: r.plate,
+          name: r.name,
+          phone: r.phone,
+          rating: rating(r),
+        })),
+    };
   }
 
   function login(d) {
@@ -372,7 +617,7 @@ export function service(
     const t = parse(row.payload),
       isOpen = OPEN.includes(row.status),
       isAssigned = ASSIGNED.includes(row.status),
-      isAdmin = u.role === "admin",
+      isAdmin = staff(u),
       driver = row.driver ? user(row.driver) : null,
       passenger = user(row.passenger),
       cancellation =
@@ -563,7 +808,7 @@ export function service(
   /** Búsqueda paginada de cuentas (solo central). */
   function users({ role = "conductor", query = "", filter = "", offset = 0 }) {
     const where = ["role=?", "deleted=0"],
-      args = [role === "pasajero" ? "pasajero" : "conductor"],
+      args = [["pasajero", "propietario"].includes(role) ? role : "conductor"],
       text = clean(query, 60).toLowerCase();
     if (text) {
       where.push(
@@ -584,11 +829,40 @@ export function service(
         `SELECT * FROM users WHERE ${clause} ORDER BY approved,created DESC LIMIT 30 OFFSET ?`,
       )
         .all(...args, skip)
-        .map((x) => ({
-          ...safe(x),
-          created: x.created,
-          location: freshLocation(x),
-        })),
+        .map((x) => {
+          const v = x.role === "conductor" ? verification(x) : null;
+          return {
+            ...safe(x),
+            created: x.created,
+            location: freshLocation(x),
+            ...(v
+              ? {
+                  docs: {
+                    uploaded: DRIVER_DOCUMENTS.length - v.missing.length,
+                    required: DRIVER_DOCUMENTS.length,
+                    rejected: v.rejected.length,
+                  },
+                  unit: v.vehicle && {
+                    id: v.vehicle.id,
+                    plate: v.vehicle.plate,
+                    approved: v.vehicle.approved,
+                    owner: v.vehicle.owner?.name,
+                    mine: v.vehicle.mine,
+                  },
+                  request: v.request,
+                }
+              : {}),
+            ...(x.role === "propietario"
+              ? {
+                  vehicles: q(
+                    "SELECT id,plate,model,approved FROM vehicles WHERE owner=? ORDER BY created",
+                  )
+                    .all(x.id)
+                    .map((c) => ({ ...c, approved: !!c.approved })),
+                }
+              : {}),
+          };
+        }),
     };
   }
 
@@ -657,14 +931,20 @@ export function service(
       }
       // Último viaje cerrado: permite avisar por qué terminó.
       const lastRow =
-        u.role === "admin"
+        staff(u)
           ? null
           : q(
               `SELECT * FROM trips WHERE ${u.role === "conductor" ? "driver" : "passenger"}=? AND status IN ('completed','cancelled') ORDER BY created DESC LIMIT 1`,
             ).get(id);
       extra.last = lastRow ? tripView(lastRow, u) : null;
-      if (!lite && u.role !== "admin") extra.history = history(id);
-      if (u.role === "admin") {
+      if (!lite && !staff(u)) extra.history = history(id);
+      if (u.role === "conductor") {
+        extra.verification = verification(u);
+        if (!lite || q("SELECT 1 FROM vehicles WHERE owner=?").get(id))
+          extra.owned = ownerPanel(id);
+      }
+      if (u.role === "propietario") extra.owned = ownerPanel(id);
+      if (staff(u)) {
         extra = {
           policy: rules(),
           // Conductores en línea con GPS reciente, para el mapa.
@@ -712,6 +992,12 @@ export function service(
             drivers: q(
               "SELECT COUNT(*) n FROM users WHERE role='conductor' AND deleted=0",
             ).get().n,
+            owners: q(
+              "SELECT COUNT(*) n FROM users WHERE role='propietario' AND deleted=0",
+            ).get().n,
+            vehiclesPending: q(
+              "SELECT COUNT(*) n FROM vehicles WHERE approved=0",
+            ).get().n,
             pending: q(
               "SELECT COUNT(*) n FROM users WHERE role='conductor' AND deleted=0 AND approved=0 AND blocked=0",
             ).get().n,
@@ -722,17 +1008,17 @@ export function service(
         };
       }
       const events = q(
-          u.role === "admin"
+          staff(u)
             ? "SELECT e.*,u.name ownerName,u.phone ownerPhone,u.role ownerRole FROM events e LEFT JOIN users u ON u.id=e.owner ORDER BY e.created DESC LIMIT 100"
             : "SELECT * FROM events WHERE owner=? ORDER BY created DESC LIMIT 30",
         )
-        .all(...(u.role === "admin" ? [] : [id]))
+        .all(...(staff(u) ? [] : [id]))
         .map((e) => ({ ...e, payload: parse(e.payload) }));
       return {
         now: at,
         user: safe(u),
         trip,
-        zones: zones().filter((z) => u.role === "admin" || z.enabled),
+        zones: zones().filter((z) => staff(u) || z.enabled),
         tariff: rate,
         location: parse(u.location),
         events,
@@ -834,7 +1120,11 @@ export function service(
       }
       let result = { ok: true };
       const admin = () => {
-        if (u.role !== "admin") throw fail(403, "Solo central");
+        if (!staff(u)) throw fail(403, "Solo central");
+      };
+      // Dinero, tarifas, reglas y personal: solo la cuenta administradora.
+      const owner = () => {
+        if (u.role !== "admin") throw fail(403, "Solo la administración");
       };
       const at = now();
 
@@ -843,15 +1133,111 @@ export function service(
         const target = user(d.id);
         if (target?.role !== "conductor")
           throw fail(404, "Conductor no encontrado");
+        if (d.approved) {
+          const v = verification(target);
+          if (requireDocuments && v.missing.length)
+            throw fail(409, "Faltan documentos: " + v.missing.join(", "));
+          if (requireDocuments && v.rejected.length)
+            throw fail(409, "Hay documentos rechazados pendientes de corregir");
+          // Aprobar la cuenta aprueba los documentos revisados.
+          q(
+            "UPDATE documents SET status='approved',reviewed=? WHERE user=? AND vehicle IS NULL AND status='pending' AND kind<>'shift'",
+          ).run(at, d.id);
+          // Y también su unidad, si aún no lo está y está completa.
+          const car = vehicleRow(target.vehicle_id);
+          if (car && !car.approved) approveVehicle(car, at);
+        }
         q("UPDATE users SET approved=?,online=0 WHERE id=?").run(
           d.approved ? 1 : 0,
           d.id,
         );
+      } else if (action === "vehicle-approve") {
+        admin();
+        const car = vehicleRow(d.id);
+        if (!car) throw fail(404, "Unidad no encontrada");
+        if (d.approved) approveVehicle(car, at);
+        else {
+          q("UPDATE vehicles SET approved=0 WHERE id=?").run(car.id);
+          q("UPDATE users SET online=0 WHERE vehicle_id=?").run(car.id);
+        }
+      } else if (action === "vehicle-add") {
+        if (!["propietario", "conductor"].includes(u.role))
+          throw fail(403, "Solo propietarios");
+        result = { ok: true, vehicle: addVehicle(id, d) };
+        // Un conductor sin unidad empieza a manejar la que registra.
+        if (u.role === "conductor" && !u.vehicle_id)
+          assign(id, result.vehicle.id);
+      } else if (action === "link-request") {
+        if (u.role !== "conductor") throw fail(403, "Solo choferes");
+        const car = q("SELECT * FROM vehicles WHERE plate=?").get(
+          clean(d.plate, 15).toUpperCase(),
+        );
+        if (!car)
+          throw fail(
+            404,
+            "Esa unidad aún no está registrada. Pide al propietario que la registre primero.",
+          );
+        requestLink(id, car);
+      } else if (action === "link-respond") {
+        const link = q(
+          "SELECT l.*,v.owner FROM links l JOIN vehicles v ON v.id=l.vehicle WHERE l.id=?",
+        ).get(d.id);
+        if (!link || link.owner !== id || link.status !== "pending")
+          throw fail(404, "Solicitud no encontrada");
+        q("UPDATE links SET status=?,responded=? WHERE id=?").run(
+          d.accept ? "active" : "rejected",
+          at,
+          link.id,
+        );
+        if (d.accept) {
+          q(
+            "UPDATE links SET status='ended',responded=? WHERE driver=? AND status='active' AND id<>?",
+          ).run(at, link.driver, link.id);
+          assign(link.driver, link.vehicle);
+        }
+      } else if (action === "unassign") {
+        // El propietario retira a un chofer, o el chofer deja la unidad.
+        const driver = user(d.driver || id),
+          car = vehicleRow(driver?.vehicle_id);
+        if (!car || (car.owner !== id && driver.id !== id))
+          throw fail(404, "Chofer no encontrado");
+        if (driver.id === car.owner && driver.id === id && d.driver === undefined)
+          throw fail(409, "Eres el propietario de esta unidad");
+        q(
+          "UPDATE links SET status='ended',responded=? WHERE driver=? AND vehicle=? AND status='active'",
+        ).run(at, driver.id, car.id);
+        assign(driver.id, null);
+      } else if (action === "doc-review") {
+        admin();
+        const doc = q("SELECT * FROM documents WHERE id=?").get(d.id);
+        if (!doc) throw fail(404, "Documento no encontrado");
+        if (!["approved", "rejected"].includes(d.status))
+          throw fail(400, "Estado inválido");
+        const note = clean(d.note, 160);
+        if (d.status === "rejected" && !note)
+          throw fail(400, "Escribe el motivo del rechazo");
+        q("UPDATE documents SET status=?,note=?,reviewed=? WHERE id=?").run(
+          d.status,
+          note,
+          at,
+          d.id,
+        );
+        // Un documento rechazado retira la aprobación hasta corregirlo.
+        if (d.status === "rejected" && doc.vehicle) {
+          q("UPDATE vehicles SET approved=0 WHERE id=?").run(doc.vehicle);
+          q("UPDATE users SET online=0 WHERE vehicle_id=?").run(doc.vehicle);
+        } else if (d.status === "rejected" && doc.kind !== "shift")
+          q("UPDATE users SET approved=0,online=0 WHERE id=?").run(doc.user);
+      } else if (action === "staff-create") {
+        owner();
+        result = {
+          ok: true,
+          user: register({ ...d, role: "operador" }, true),
+        };
       } else if (action === "block") {
         admin();
         const target = user(d.id);
-        if (!target || target.role === "admin")
-          throw fail(404, "Cuenta no encontrada");
+        if (!target || staff(target)) throw fail(404, "Cuenta no encontrada");
         q("UPDATE users SET blocked=?,online=0 WHERE id=?").run(
           d.blocked ? 1 : 0,
           d.id,
@@ -861,7 +1247,7 @@ export function service(
       } else if (action === "reset-code") {
         admin();
         const target = user(d.id);
-        if (!target || target.deleted || target.role === "admin")
+        if (!target || target.deleted || staff(target))
           throw fail(404, "Cuenta no encontrada");
         const code = String(randomInt(0, 100000000)).padStart(8, "0");
         q(
@@ -872,12 +1258,21 @@ export function service(
         if (u.role !== "conductor" || !u.approved)
           throw fail(403, "Tu cuenta aún no está aprobada por la central");
         const value = typeof d.online === "boolean" ? d.online : !u.online;
+        if (value && requirePhone && !u.phone_verified)
+          throw fail(403, "Verifica tu teléfono antes de conectarte");
+        const car = vehicleRow(u.vehicle_id);
+        if (value && !car)
+          throw fail(409, "Necesitas una unidad asignada para conectarte");
+        if (value && !car.approved)
+          throw fail(409, "La central aún no aprueba la unidad " + car.plate);
+        if (value && verification(u).shiftSelfie)
+          throw fail(428, "Tómate una selfie para iniciar tu jornada");
         q("UPDATE users SET online=? WHERE id=?").run(
           value ? 1 : 0,
           id,
         );
       } else if (action === "zone-save") {
-        admin();
+        owner();
         const z = {
           id: clean(d.id, 40) || randomUUID(),
           name: clean(d.name, 80),
@@ -907,12 +1302,12 @@ export function service(
         monitors.clear();
         memo = {};
       } else if (action === "zone-delete") {
-        admin();
+        owner();
         q("DELETE FROM zones WHERE id=?").run(d.id);
         monitors.clear();
         memo = {};
       } else if (action === "policy") {
-        admin();
+        owner();
         const p = {
           enforcePickup: !!d.enforcePickup,
           graceSeconds: Number(d.graceSeconds),
@@ -937,7 +1332,7 @@ export function service(
         monitors.clear();
         memo = {};
       } else if (action === "tariff") {
-        admin();
+        owner();
         q("UPDATE policy SET payload=? WHERE id=2").run(
           JSON.stringify(validateTariff(d)),
         );
@@ -949,13 +1344,12 @@ export function service(
         const name = clean(d.name, 60),
           phone = phoneOf(d.phone);
         if (name.length < 2) throw fail(400, "Escribe tu nombre");
-        if (u.role !== "admin" && (phone.length < 10 || phone.length > 15))
+        if (!staff(u) && (phone.length < 10 || phone.length > 15))
           throw fail(400, "Escribe tu teléfono a 10 dígitos");
-        q("UPDATE users SET name=?,phone=? WHERE id=?").run(
-          name,
-          phone || null,
-          id,
-        );
+        // Un número nuevo debe verificarse otra vez.
+        q(
+          "UPDATE users SET name=?,phone=?,phone_verified=CASE WHEN phone IS ? THEN phone_verified ELSE 0 END WHERE id=?",
+        ).run(name, phone || null, phone || null, id);
       } else if (action === "password") {
         unlocked(u);
         if (!verify(u, d.current)) {
@@ -974,7 +1368,7 @@ export function service(
           );
         }
       } else if (action === "delete-account") {
-        if (u.role === "admin")
+        if (staff(u))
           throw fail(403, "La cuenta de central no se elimina desde la app");
         unlocked(u);
         if (!verify(u, d.password)) {
@@ -988,9 +1382,29 @@ export function service(
               .get(id, id)
           )
             throw fail(409, "Termina o cancela tu viaje antes de eliminar la cuenta");
+          // Sus unidades dejan de operar: los choferes quedan sin unidad.
+          const cars = q("SELECT id FROM vehicles WHERE owner=?").all(id);
+          for (const car of cars) {
+            if (
+              q(
+                `SELECT t.id FROM trips t JOIN users u ON u.id=t.driver WHERE u.vehicle_id=? AND t.status IN (${inList(ASSIGNED)})`,
+              ).get(car.id)
+            )
+              throw fail(409, "Uno de tus choferes tiene un viaje en curso");
+            q(
+              "UPDATE users SET vehicle_id=NULL,plate=NULL,vehicle=NULL,online=0 WHERE vehicle_id=?",
+            ).run(car.id);
+            q("UPDATE vehicles SET approved=0 WHERE id=?").run(car.id);
+            q(
+              "UPDATE links SET status='ended',responded=? WHERE vehicle=? AND status IN ('pending','active')",
+            ).run(at, car.id);
+          }
+          q(
+            "UPDATE links SET status='cancelled',responded=? WHERE driver=? AND status IN ('pending','active')",
+          ).run(at, id);
           // Se conservan los viajes para contabilidad, sin datos personales.
           q(
-            "UPDATE users SET email=?,name='Cuenta eliminada',phone=NULL,plate=NULL,vehicle=NULL,location=NULL,password=?,online=0,approved=0,deleted=1 WHERE id=?",
+            "UPDATE users SET email=?,name='Cuenta eliminada',phone=NULL,plate=NULL,vehicle=NULL,vehicle_id=NULL,location=NULL,password=?,online=0,approved=0,deleted=1 WHERE id=?",
           ).run(
             `eliminada-${id}@invalid`,
             randomBytes(64).toString("hex"),
@@ -1057,6 +1471,8 @@ export function service(
         };
       } else if (action === "request") {
         if (u.role !== "pasajero") throw fail(403, "Solo pasajero");
+        if (requirePhone && !u.phone_verified)
+          throw fail(403, "Verifica tu teléfono para pedir un taxi");
         if (
           q(
               `SELECT id FROM trips WHERE passenger=? AND status IN (${inList(OPEN)})`,
@@ -1105,7 +1521,7 @@ export function service(
         result.tripId = tid;
         result.quote = fare;
       } else if (action === "settle") {
-        admin();
+        owner();
         const target = user(d.id),
           amount = round2(Number(d.amount));
         if (target?.role !== "conductor")
@@ -1160,7 +1576,11 @@ export function service(
                 .get(id)
             )
               throw fail(409, "Ya tienes un viaje");
-            q("UPDATE trips SET driver=? WHERE id=?").run(id, row.id);
+            q("UPDATE trips SET driver=?,vehicle=? WHERE id=?").run(
+              id,
+              u.vehicle_id,
+              row.id,
+            );
             t.status = "accepted";
             t.accepted = at;
             q(
@@ -1334,6 +1754,181 @@ export function service(
     });
   }
 
+  /** Aprueba una unidad (exige sus documentos si la central los pide). */
+  function approveVehicle(car, at) {
+    const v = vehicleView(car);
+    if (requireDocuments && v.missing.length)
+      throw fail(409, `Faltan documentos de la unidad ${car.plate}`);
+    if (requireDocuments && v.rejected.length)
+      throw fail(409, `La unidad ${car.plate} tiene documentos rechazados`);
+    q(
+      "UPDATE documents SET status='approved',reviewed=? WHERE vehicle=? AND status='pending'",
+    ).run(at, car.id);
+    q("UPDATE vehicles SET approved=1 WHERE id=?").run(car.id);
+  }
+
+  /** Último documento personal de cada tipo. */
+  function documents(userId) {
+    const latest = new Map();
+    for (const doc of q(
+      "SELECT id,kind,mime,size,status,note,created,reviewed FROM documents WHERE user=? AND vehicle IS NULL AND status<>'replaced' ORDER BY created",
+    ).all(userId))
+      latest.set(doc.kind, doc);
+    return latest;
+  }
+  function verification(u) {
+    const docs = documents(u.id),
+      selfies = [docs.get("selfie"), docs.get("shift")]
+        .filter(Boolean)
+        .map((x) => x.created),
+      last = selfies.length ? Math.max(...selfies) : 0,
+      hours = tariff().shiftSelfieHours,
+      car = vehicleRow(u.vehicle_id),
+      link = q(
+        "SELECT l.id,l.created,v.plate,o.name owner FROM links l JOIN vehicles v ON v.id=l.vehicle JOIN users o ON o.id=v.owner WHERE l.driver=? AND l.status='pending' ORDER BY l.created DESC LIMIT 1",
+      ).get(u.id);
+    return {
+      documents: DRIVER_DOCUMENTS.map(
+        (kind) => docs.get(kind) || { kind, status: "missing" },
+      ),
+      missing: DRIVER_DOCUMENTS.filter((k) => !docs.has(k)),
+      rejected: DRIVER_DOCUMENTS.filter(
+        (k) => docs.get(k)?.status === "rejected",
+      ),
+      vehicle: car ? { ...vehicleView(car), mine: car.owner === u.id } : null,
+      request: link || null,
+      lastSelfie: last || null,
+      shiftSelfie:
+        requireDocuments && hours > 0 && now() - last > hours * 3600000,
+    };
+  }
+
+  /** Guarda un documento personal o de una unidad propia. */
+  function upload(userId, kind, mime, data, vehicleId = null) {
+    const u = user(userId);
+    if (!u || u.deleted) throw fail(401, "Inicia sesión");
+    if (!DOCUMENT_KINDS.includes(kind)) throw fail(400, "Tipo de documento inválido");
+    let car = null;
+    if (VEHICLE_DOCUMENTS.includes(kind)) {
+      car = vehicleRow(vehicleId || u.vehicle_id);
+      if (!car || car.owner !== userId)
+        throw fail(403, "Solo el propietario sube los documentos de la unidad");
+    } else if (u.role !== "conductor" && kind !== "selfie")
+      throw fail(403, "Solo conductores");
+    const magic = MIME[mime];
+    if (!magic || !magic.every((b, i) => data[i] === b))
+      throw fail(415, "Sube una foto (JPG, PNG o WebP) o un PDF");
+    if (["selfie", "shift", "vehicle"].includes(kind) && mime === "application/pdf")
+      throw fail(415, "Debe ser una foto");
+    if (data.length < 1000) throw fail(400, "El archivo está vacío o dañado");
+    const id = randomUUID(),
+      at = now();
+    writeFileSync(join(folder, id), data, { mode: 0o600 });
+    transaction(() => {
+      if (car)
+        q(
+          "UPDATE documents SET status='replaced' WHERE vehicle=? AND kind=? AND status<>'replaced'",
+        ).run(car.id, kind);
+      else if (kind !== "shift")
+        q(
+          "UPDATE documents SET status='replaced' WHERE user=? AND vehicle IS NULL AND kind=? AND status<>'replaced'",
+        ).run(userId, kind);
+      q("INSERT INTO documents VALUES(?,?,?,?,?,?,?,?,?,NULL,?)").run(
+        id,
+        userId,
+        kind,
+        mime,
+        data.length,
+        createHash("sha256").update(data).digest("hex"),
+        kind === "shift" ? "approved" : "pending",
+        "",
+        at,
+        car?.id ?? null,
+      );
+    });
+    return { id, kind, status: kind === "shift" ? "approved" : "pending" };
+  }
+
+  /** Lee un documento: quien lo subió, el dueño de la unidad o la central. */
+  function readDocument(viewerId, docId) {
+    const viewer = user(viewerId),
+      doc = q("SELECT * FROM documents WHERE id=?").get(String(docId)),
+      car = doc?.vehicle ? vehicleRow(doc.vehicle) : null;
+    if (
+      !doc ||
+      !(doc.user === viewerId || staff(viewer) || car?.owner === viewerId)
+    )
+      throw fail(404, "Documento no encontrado");
+    return { mime: doc.mime, data: readFileSync(join(folder, doc.id)) };
+  }
+
+  /** Documentos de un chofer o de una unidad, para la central. */
+  function reviewDocuments(viewerId, userId, vehicleId) {
+    if (!staff(user(viewerId))) throw fail(403, "Solo central");
+    if (vehicleId) {
+      const car = vehicleRow(vehicleId);
+      if (!car) throw fail(404, "Unidad no encontrada");
+      return { vehicle: vehicleView(car, true) };
+    }
+    const target = user(userId);
+    if (!target) throw fail(404, "Cuenta no encontrada");
+    return {
+      user: safe(target),
+      ...verification(target),
+      shifts: q(
+        "SELECT id,created FROM documents WHERE user=? AND kind='shift' ORDER BY created DESC LIMIT 6",
+      ).all(userId),
+    };
+  }
+
+  /** Genera un código de verificación del teléfono (máximo 6 al día). */
+  function otpIssue(userId) {
+    return transaction(() => {
+      const u = user(userId),
+        at = now(),
+        day = new Date(at).toISOString().slice(0, 10);
+      if (!u || u.deleted) throw fail(401, "Inicia sesión");
+      if (!u.phone) throw fail(400, "Agrega tu teléfono en tu cuenta");
+      if (u.phone_verified) throw fail(409, "Tu teléfono ya está verificado");
+      if (u.otp_sent && at - u.otp_sent < 60000)
+        throw fail(429, "Espera un minuto para pedir otro código");
+      const count = u.otp_day === day ? u.otp_count : 0;
+      if (count >= 6)
+        throw fail(429, "Llegaste al límite de códigos de hoy. Intenta mañana.");
+      const code = String(randomInt(0, 1000000)).padStart(6, "0");
+      q(
+        "UPDATE users SET otp_hash=?,otp_expires=?,otp_tries=0,otp_sent=?,otp_day=?,otp_count=? WHERE id=?",
+      ).run(hash(userId + code), at + OTP_MS, at, day, count + 1, userId);
+      return { code, phone: u.phone };
+    });
+  }
+
+  function otpCheck(userId, code) {
+    return transaction(() => {
+      const u = user(userId);
+      if (!u?.otp_hash || u.otp_expires < now())
+        throw fail(400, "El código venció. Pide uno nuevo.");
+      if (u.otp_tries >= 5)
+        throw fail(429, "Demasiados intentos. Pide un código nuevo.");
+      const given = Buffer.from(hash(userId + clean(code, 10)));
+      if (!timingSafeEqual(given, Buffer.from(u.otp_hash))) {
+        q("UPDATE users SET otp_tries=otp_tries+1 WHERE id=?").run(userId);
+        throw fail(400, "Código incorrecto");
+      }
+      // Un mismo número no puede verificar dos cuentas del mismo tipo.
+      if (
+        q(
+          "SELECT id FROM users WHERE phone=? AND role=? AND phone_verified=1 AND deleted=0 AND id<>?",
+        ).get(u.phone, u.role, userId)
+      )
+        throw fail(409, "Este teléfono ya está registrado en otra cuenta");
+      q(
+        "UPDATE users SET phone_verified=1,otp_hash=NULL,otp_expires=NULL WHERE id=?",
+      ).run(userId);
+      return { ok: true };
+    });
+  }
+
   /** Viaje con tarjeta que el pasajero aún debe (últimos 30 días). */
   function unpaidTrip(passengerId) {
     return q(
@@ -1472,6 +2067,11 @@ export function service(
     payable,
     saveCheckout,
     confirmPayment,
+    upload,
+    readDocument,
+    reviewDocuments,
+    otpIssue,
+    otpCheck,
     healthy() {
       return q("SELECT 1 ok").get().ok === 1;
     },
@@ -1480,6 +2080,7 @@ export function service(
     },
     close() {
       db.close();
+      if (temporary) rmSync(folder, { recursive: true, force: true });
     },
   };
 }

@@ -11,8 +11,10 @@ android {
         applicationId 'app.cerca.pasajero'
         minSdk 26
         targetSdk 35
-        versionCode 8
-        versionName '1.0.0'
+        versionCode 9
+        versionName '1.1.0'
+        // Solo español: se descartan las traducciones de las bibliotecas.
+        resourceConfigurations += ['es']
         manifestPlaceholders = [mapsKey: System.getenv('MAPS_ANDROID_API_KEY') ?: '']
         // Servidor HTTPS fijo para distribución; vacío = se pregunta al abrir.
         buildConfigField 'String', 'SERVER_URL', "\"${(System.getenv('CERCA_SERVER_URL') ?: '').replaceAll('/+$', '')}\""
@@ -29,7 +31,11 @@ android {
     }
     buildTypes {
         release {
-            minifyEnabled false
+            // R8 reduce el código y quita recursos sin uso (incluido lo que no
+            // se usa de Google Maps), sin quitar el SDK.
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (keystore) signingConfig signingConfigs.release
         }
     }

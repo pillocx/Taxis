@@ -24,6 +24,7 @@ const status = (code) => (e) => e.status === code;
 function world() {
   const clock = { at: Date.UTC(2026, 0, 15, 18, 0, 0) }; // mediodía en México
   const s = service(":memory:", { now: () => clock.at });
+  let plates = 100;
   const account = (role, email, extra = {}) =>
     s.register({
       role,
@@ -32,7 +33,7 @@ function world() {
       phone: "771 123 4567",
       password,
       accept: true,
-      plate: "HID-123",
+      plate: role === "conductor" ? `HID-${plates++}` : undefined,
       vehicle: "Sedán blanco",
       ...extra,
     });
@@ -89,7 +90,7 @@ test("viaje completo: oferta exclusiva, PIN, chat, SOS, cobro y calificaciones",
     assert.equal(s.snapshot(other.id).trip, null);
     const seenByPassenger = s.snapshot(p.id).trip;
     assert.equal(seenByPassenger.driver.phone, "7711234567");
-    assert.equal(seenByPassenger.driver.plate, "HID-123");
+    assert.match(seenByPassenger.driver.plate, /^HID-\d{3}$/);
     assert.equal(s.snapshot(d.id).trip.passenger.phone, "7711234567");
     assert.equal(s.snapshot(d.id).trip.pin, undefined);
 
@@ -947,6 +948,7 @@ test("HTTP: cobro con tarjeta contra una pasarela simulada", async () => {
         GEOCODER_URL: "",
         MERCADOPAGO_ACCESS_TOKEN: "TEST-token",
         MERCADOPAGO_API_URL: `http://127.0.0.1:${gateway.address().port}`,
+        REQUIRE_DOCUMENTS: "0",
       },
     }),
     a = await app.listen(),
@@ -1041,5 +1043,350 @@ test("HTTP: cobro con tarjeta contra una pasarela simulada", async () => {
   } finally {
     await app.close();
     await new Promise((r) => gateway.close(r));
+  }
+});
+
+const JPEG = Buffer.concat([
+  Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+  Buffer.alloc(2000, 7),
+]);
+
+test("registro: verificación por WhatsApp, documentos, selfie de jornada y operadores", () => {
+  const clock = { at: Date.UTC(2026, 0, 15, 18) };
+  const s = service(":memory:", {
+    now: () => clock.at,
+    requirePhone: true,
+    requireDocuments: true,
+  });
+  try {
+    const base = {
+      name: "Persona prueba",
+      phone: "7711234567",
+      password,
+      accept: true,
+      plate: "HID-123",
+      vehicle: "Sedán blanco",
+    };
+    const admin = s.register(
+        { role: "admin", email: "a@example.test", name: "Central", password },
+        true,
+      ),
+      p = s.register({ ...base, role: "pasajero", email: "p@example.test" }),
+      d = s.register({ ...base, role: "conductor", email: "d@example.test" });
+    assert.equal(s.snapshot(p.id).user.phoneVerified, false);
+    assert.equal(s.snapshot(admin.id).user.phoneVerified, true);
+    assert.throws(() => s.command(p.id, "request", payload), status(403));
+
+    // Código por WhatsApp: espera entre envíos, intentos limitados.
+    const { code, phone } = s.otpIssue(p.id);
+    assert.equal(phone, "7711234567");
+    assert.match(code, /^\d{6}$/);
+    assert.throws(() => s.otpIssue(p.id), status(429));
+    assert.throws(() => s.otpCheck(p.id, "000000x"), status(400));
+    s.otpCheck(p.id, code);
+    assert.equal(s.snapshot(p.id).user.phoneVerified, true);
+    assert.throws(() => s.otpIssue(p.id), status(409));
+    // Cambiar el número obliga a verificar de nuevo.
+    s.command(p.id, "profile", { name: "Ana", phone: "7710000001" });
+    assert.equal(s.snapshot(p.id).user.phoneVerified, false);
+    clock.at += 61000;
+    s.otpCheck(p.id, s.otpIssue(p.id).code);
+
+    // El mismo número no verifica dos cuentas del mismo tipo.
+    const twin = s.register({ ...base, role: "pasajero", email: "t@example.test", phone: "7710000001" });
+    assert.throws(() => s.otpCheck(twin.id, s.otpIssue(twin.id).code), status(409));
+
+    // Documentos del conductor.
+    const v0 = s.snapshot(d.id).verification;
+    assert.equal(v0.missing.length, 5);
+    assert.equal(v0.vehicle.mine, true);
+    assert.equal(v0.vehicle.missing.length, 4);
+    assert.throws(() => s.command(admin.id, "approve", { id: d.id, approved: true }), status(409));
+    assert.throws(() => s.upload(d.id, "ine_front", "image/png", JPEG), status(415));
+    assert.throws(() => s.upload(d.id, "otro", "image/jpeg", JPEG), status(400));
+    assert.throws(() => s.upload(p.id, "license", "image/jpeg", JPEG), status(403));
+    assert.throws(
+      () => s.upload(d.id, "selfie", "application/pdf", Buffer.concat([Buffer.from("%PDF"), Buffer.alloc(2000)])),
+      status(415),
+    );
+    const ids = {};
+    for (const kind of ["selfie", "ine_front", "ine_back", "license", "tarjeton", "circulation", "concession", "insurance", "vehicle"])
+      ids[kind] = s.upload(d.id, kind, "image/jpeg", JPEG).id;
+    assert.equal(s.readDocument(d.id, ids.license).data.length, JPEG.length);
+    assert.equal(s.readDocument(admin.id, ids.license).mime, "image/jpeg");
+    assert.throws(() => s.readDocument(p.id, ids.license), status(404));
+
+    // Rechazo con motivo, corrección y aprobación.
+    assert.throws(() => s.command(admin.id, "doc-review", { id: ids.license, status: "rejected" }), status(400));
+    s.command(admin.id, "doc-review", { id: ids.license, status: "rejected", note: "Ilegible" });
+    assert.deepEqual(s.snapshot(d.id).verification.rejected, ["license"]);
+    assert.throws(() => s.command(admin.id, "approve", { id: d.id, approved: true }), status(409));
+    s.upload(d.id, "license", "image/jpeg", JPEG);
+    s.command(admin.id, "approve", { id: d.id, approved: true });
+    const review = s.reviewDocuments(admin.id, d.id);
+    assert.ok(review.documents.every((x) => x.status === "approved"));
+    assert.equal(review.vehicle.approved, true, "aprobar al dueño-chofer aprueba su unidad");
+    assert.ok(review.vehicle.documents.every((x) => x.status === "approved"));
+    assert.throws(() => s.reviewDocuments(p.id, d.id), status(403));
+    assert.equal(s.users({}).items[0].docs.uploaded, 5);
+
+    // Conectarse exige teléfono verificado y selfie reciente.
+    assert.throws(() => s.command(d.id, "online", { online: true }), status(403));
+    s.otpCheck(d.id, s.otpIssue(d.id).code);
+    s.command(d.id, "online", { online: true });
+    s.command(d.id, "online", { online: false });
+    clock.at += 13 * 3600000;
+    assert.equal(s.snapshot(d.id).verification.shiftSelfie, true);
+    assert.throws(() => s.command(d.id, "online", { online: true }), status(428));
+    s.upload(d.id, "shift", "image/jpeg", JPEG);
+    s.command(d.id, "online", { online: true });
+    assert.equal(s.reviewDocuments(admin.id, d.id).shifts.length, 1);
+
+    // Operadores de la central: operan, pero no tocan dinero ni tarifas.
+    const op = s.command(admin.id, "staff-create", {
+      name: "Operadora",
+      email: "op@example.test",
+      password,
+    }).user;
+    assert.equal(op.role, "operador");
+    assert.throws(
+      () => s.command(op.id, "staff-create", { name: "X", email: "x@example.test", password }),
+      status(403),
+    );
+    assert.throws(() => s.command(op.id, "tariff", defaultTariff), status(403));
+    assert.throws(() => s.command(op.id, "settle", { id: d.id, amount: 1 }), status(403));
+    s.command(op.id, "approve", { id: d.id, approved: false });
+    assert.ok(s.snapshot(op.id, { lite: true }).stats);
+    assert.equal(s.reviewDocuments(op.id, d.id).user.id, d.id);
+    assert.throws(() => s.command(op.id, "block", { id: admin.id, blocked: true }), status(404));
+  } finally {
+    s.close();
+  }
+});
+
+test("HTTP: código por WhatsApp simulado y subida de documentos", async () => {
+  const sent = [];
+  const meta = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const c of req) body += c;
+    sent.push({ url: req.url, auth: req.headers.authorization, body: JSON.parse(body) });
+    res.setHeader("Content-Type", "application/json");
+    res.end('{"messages":[{"id":"wamid.1"}]}');
+  });
+  await new Promise((r) => meta.listen(0, "127.0.0.1", r));
+  const app = createApp({
+      env: {
+        GEOCODER_URL: "",
+        WHATSAPP_TOKEN: "WA-token",
+        WHATSAPP_PHONE_NUMBER_ID: "12345",
+        WHATSAPP_API_URL: `http://127.0.0.1:${meta.address().port}`,
+      },
+    }),
+    a = await app.listen(),
+    base = `http://127.0.0.1:${a.port}`;
+  try {
+    assert.equal((await (await fetch(base + "/config")).json()).verify, "live");
+    const post = (path, data, token, type = "application/json") =>
+      fetch(base + path, {
+        method: "POST",
+        headers: {
+          "Content-Type": type,
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+        },
+        body: type === "application/json" ? JSON.stringify(data) : data,
+      });
+    await post("/api/register", {
+      role: "conductor",
+      name: "Daniel",
+      email: "d@example.test",
+      phone: "7711112222",
+      password,
+      accept: true,
+      plate: "HID-123",
+      vehicle: "Sedán",
+    });
+    const { token } = await (
+      await post("/api/login", { email: "d@example.test", password })
+    ).json();
+    const r = await (await post("/api/verify/send", {}, token)).json();
+    assert.equal(r.code, undefined, "el código nunca viaja en la respuesta");
+    assert.equal(sent[0].url, "/12345/messages");
+    assert.equal(sent[0].auth, "Bearer WA-token");
+    assert.equal(sent[0].body.to, "527711112222");
+    const code = sent[0].body.template.components[0].parameters[0].text;
+    assert.equal((await post("/api/verify/check", { code: "000000" }, token)).status, 400);
+    const ok = await (await post("/api/verify/check", { code }, token)).json();
+    assert.equal(ok.state.user.phoneVerified, true);
+
+    const up = await post("/api/documents?kind=license", JPEG, token, "image/jpeg");
+    assert.equal(up.status, 201);
+    const { id } = await up.json();
+    const file = await fetch(base + "/api/documents/" + id, {
+      headers: { Authorization: "Bearer " + token },
+    });
+    assert.equal(file.status, 200);
+    assert.match(file.headers.get("content-security-policy"), /sandbox/);
+    assert.equal(Buffer.from(await file.arrayBuffer()).length, JPEG.length);
+    assert.equal((await fetch(base + "/api/documents/" + id)).status, 401);
+    assert.equal(
+      (await post("/api/documents?kind=license", Buffer.from("<html>"), token, "image/jpeg")).status,
+      415,
+    );
+    const big = await post(
+      "/api/documents?kind=license",
+      Buffer.alloc(9 * 1024 * 1024),
+      token,
+      "image/jpeg",
+    ).catch(() => ({ status: 413 }));
+    assert.equal(big.status, 413);
+  } finally {
+    await app.close();
+    await new Promise((r) => meta.close(r));
+  }
+});
+
+
+test("propietarios: registran unidades, aceptan choferes y ven lo que produce cada unidad", () => {
+  const clock = { at: Date.UTC(2026, 0, 15, 18) };
+  const s = service(":memory:", { now: () => clock.at, requireDocuments: true });
+  try {
+    const base = { name: "Persona prueba", phone: "7711234567", password, accept: true };
+    const admin = s.register({ role: "admin", email: "a@example.test", name: "Central", password }, true),
+      owner = s.register({ ...base, role: "propietario", email: "dueno@example.test", name: "Don Rafael" }),
+      p = s.register({ ...base, role: "pasajero", email: "p@example.test" });
+    assert.equal(owner.role, "propietario");
+
+    // El chofer no puede ligarse a una unidad que no existe.
+    assert.throws(
+      () => s.register({ ...base, role: "conductor", email: "c@example.test", owner: false, plate: "PAC-001" }),
+      status(404),
+    );
+    const { vehicle } = s.command(owner.id, "vehicle-add", {
+      plate: "pac-001",
+      model: "Nissan Versa 2023",
+      category: "plus",
+      concession: "HGO-12345",
+    });
+    assert.equal(vehicle.plate, "PAC-001");
+    assert.throws(() => s.command(owner.id, "vehicle-add", { plate: "PAC-001", model: "Otro" }), status(409));
+    assert.throws(() => s.command(p.id, "vehicle-add", { plate: "PAC-002", model: "Otro" }), status(403));
+    for (const kind of ["circulation", "concession", "insurance", "vehicle"])
+      s.upload(owner.id, kind, "image/jpeg", JPEG, vehicle.id);
+
+    // Chofer que no es dueño: sus documentos personales y solicitud al dueño.
+    const d = s.register({ ...base, role: "conductor", email: "c@example.test", owner: false, plate: "PAC-001" });
+    const v = s.snapshot(d.id).verification;
+    assert.equal(v.vehicle, null);
+    assert.equal(v.request.plate, "PAC-001");
+    assert.equal(v.request.owner, "Don Rafael");
+    assert.throws(
+      () => s.upload(d.id, "circulation", "image/jpeg", JPEG),
+      status(403),
+      "solo el propietario sube los documentos de la unidad",
+    );
+    for (const kind of ["selfie", "ine_front", "ine_back", "license", "tarjeton"])
+      s.upload(d.id, kind, "image/jpeg", JPEG);
+
+    const panel = s.snapshot(owner.id).owned;
+    assert.equal(panel.vehicles[0].missing.length, 0);
+    assert.equal(panel.requests.length, 1);
+    assert.throws(() => s.command(d.id, "link-respond", { id: panel.requests[0].id, accept: true }), status(404));
+    s.command(owner.id, "link-respond", { id: panel.requests[0].id, accept: true });
+    const assigned = s.snapshot(d.id);
+    assert.equal(assigned.user.plate, "PAC-001");
+    assert.equal(assigned.user.category, "plus");
+    assert.equal(assigned.verification.vehicle.mine, false);
+    assert.equal(assigned.verification.vehicle.owner.name, "Don Rafael");
+
+    // El dueño ve los documentos de su unidad, pero no los personales del chofer.
+    const circ = s.reviewDocuments(admin.id, null, vehicle.id).vehicle.documents[0];
+    assert.equal(s.readDocument(owner.id, circ.id).mime, "image/jpeg");
+    const ine = assigned.verification.documents[1];
+    assert.throws(() => s.readDocument(owner.id, ine.id), status(404));
+
+    // La central aprueba al chofer y con él la unidad.
+    s.command(admin.id, "approve", { id: d.id, approved: true });
+    assert.equal(s.snapshot(owner.id).owned.vehicles[0].approved, true);
+    s.command(d.id, "online", { online: true });
+    s.command(d.id, "location", { ...payload.pickup, accuracy: 5 });
+
+    // Un viaje queda registrado en la unidad.
+    const { tripId } = s.command(p.id, "request", payload);
+    s.snapshot(d.id);
+    s.command(d.id, "accept", { tripId });
+    s.command(d.id, "arrive", { tripId });
+    s.command(d.id, "start", { tripId, pin: s.snapshot(p.id).trip.pin });
+    s.command(d.id, "finish", { tripId });
+    s.command(d.id, "cash", { tripId, amount: 50 });
+    const unit = s.snapshot(owner.id).owned.vehicles[0];
+    assert.equal(unit.earnings.today.trips, 1);
+    assert.equal(unit.drivers[0].name, "Persona prueba");
+
+    // Un documento de la unidad rechazado la desactiva.
+    s.command(admin.id, "doc-review", { id: circ.id, status: "rejected", note: "Vencida" });
+    assert.equal(s.snapshot(d.id).user.online, false);
+    assert.throws(() => s.command(d.id, "online", { online: true }), status(409));
+
+    // No se cambia de unidad a un chofer con viaje en curso.
+    s.db.exec("UPDATE vehicles SET approved=1");
+    s.command(d.id, "online", { online: true });
+    s.command(d.id, "location", { ...payload.pickup, accuracy: 5 });
+    const busy = s.command(p.id, "request", payload).tripId;
+    s.snapshot(d.id);
+    s.command(d.id, "accept", { tripId: busy });
+    assert.throws(() => s.command(owner.id, "unassign", { driver: d.id }), status(409));
+    s.command(d.id, "withdraw", { tripId: busy });
+    s.command(p.id, "cancel", { tripId: busy });
+
+    // El dueño retira al chofer.
+    s.command(owner.id, "unassign", { driver: d.id });
+    assert.equal(s.snapshot(d.id).verification.vehicle, null);
+    assert.throws(() => s.command(d.id, "online", { online: true }), status(409));
+    assert.equal(s.users({ role: "propietario" }).items[0].vehicles[0].plate, "PAC-001");
+    assert.equal(s.snapshot(admin.id, { lite: true }).stats.owners, 1);
+
+    // Placas duplicadas y registros que fallan no dejan cuentas a medias.
+    assert.throws(
+      () => s.register({ ...base, role: "conductor", email: "dup@example.test", plate: "PAC-001", vehicle: "Otro" }),
+      status(409),
+    );
+    assert.throws(() => s.login({ email: "dup@example.test", password }), status(401));
+
+    // Si el propietario elimina su cuenta, sus unidades dejan de operar.
+    s.command(owner.id, "link-respond", { id: (s.command(d.id, "link-request", { plate: "PAC-001" }), s.snapshot(owner.id).owned.requests[0].id), accept: true });
+    assert.equal(s.snapshot(d.id).user.plate, "PAC-001");
+    s.command(owner.id, "delete-account", { password });
+    assert.equal(s.snapshot(d.id).verification.vehicle, null);
+    assert.equal(s.snapshot(d.id).user.online, false);
+  } finally {
+    s.close();
+  }
+});
+
+test("migración: los conductores anteriores conservan su unidad", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cerca-"));
+  const file = join(dir, "v3.sqlite");
+  let s = service(file);
+  const d = s.register({
+    role: "conductor",
+    email: "d@example.test",
+    name: "Daniel",
+    phone: "7711234567",
+    password,
+    accept: true,
+    plate: "HID-900",
+    vehicle: "Tsuru",
+  });
+  // Simula una base de la versión 3: sin unidades.
+  s.db.exec("DELETE FROM vehicles; UPDATE users SET vehicle_id=NULL; PRAGMA user_version=3");
+  s.close();
+  s = service(file);
+  try {
+    const v = s.snapshot(d.id).verification.vehicle;
+    assert.equal(v.plate, "HID-900");
+    assert.equal(v.mine, true);
+  } finally {
+    s.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

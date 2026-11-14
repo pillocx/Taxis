@@ -1163,6 +1163,147 @@ dialog h2 {
   font-size: 15px;
 }
 
+/* ── Registro: verificación, documentos y cámara ── */
+.verify {
+  text-align: center;
+}
+.verify form,
+.verify label {
+  text-align: left;
+}
+.wa-icon {
+  width: 64px;
+  height: 64px;
+  margin: 4px auto 12px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: #25d366;
+  color: #fff;
+}
+.wa-icon .icon {
+  width: 32px;
+  height: 32px;
+}
+.verify h2 {
+  margin-bottom: 8px;
+}
+.progress {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--field);
+  overflow: hidden;
+  margin-top: 14px;
+}
+.progress span {
+  display: block;
+  height: 100%;
+  background: var(--blue);
+  border-radius: 4px;
+}
+.docs {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.doc {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border: 1.5px solid var(--line);
+  border-radius: 14px;
+}
+.doc strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 4px;
+}
+.doc p {
+  font-size: 12px;
+  margin-top: 4px;
+}
+.doc.rejected {
+  border-color: var(--coral);
+}
+.doc.approved .icon {
+  color: var(--green);
+}
+.doc button {
+  flex: none;
+}
+.camera {
+  position: relative;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #000;
+  aspect-ratio: 1;
+  margin-top: 12px;
+}
+.camera video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+.face-guide {
+  position: absolute;
+  inset: 12% 22% 10%;
+  border: 3px dashed #ffffffb0;
+  border-radius: 50% 50% 46% 46%;
+  pointer-events: none;
+}
+dialog.wide {
+  max-width: 900px;
+}
+.review {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.review figure {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+  align-content: start;
+}
+.review img {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  border-radius: 12px;
+  background: var(--field);
+  cursor: zoom-in;
+}
+.review.shifts img {
+  aspect-ratio: 1;
+}
+
+.small-seg button {
+  font-size: 12px;
+}
+.section-title {
+  margin: 8px 4px 12px;
+}
+.add-unit summary {
+  cursor: pointer;
+  font-weight: 700;
+  padding: 10px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--blue);
+}
+.driver-row {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.driver-row:last-of-type {
+  border-bottom: 0;
+}
+
 /* ── Páginas legales ── */
 .legal {
   max-width: 720px;
