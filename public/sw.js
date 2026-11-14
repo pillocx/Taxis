@@ -1,6 +1,6 @@
 // Service worker: primero la red; la copia local solo cubre cortes de conexión.
 // Nunca guarda respuestas de la API ni de la configuración.
-const CACHE = "cerca-v1";
+const CACHE = "cerca-v2";
 const SHELL = [
   "/",
   "/style.css",

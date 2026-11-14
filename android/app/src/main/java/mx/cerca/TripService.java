@@ -129,6 +129,10 @@ public class TripService extends Service implements LocationListener {
 
     /** Ciclo en segundo plano: envía la ubicación y consulta el viaje. */
     private void poll() {
+        if (MainActivity.visible) {
+            worker.postDelayed(this::poll, POLL_MS);
+            return;
+        }
         try {
             Location loc = last;
             long now = System.currentTimeMillis();

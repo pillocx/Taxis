@@ -64,15 +64,35 @@ docker build -t cerca .
 docker run -d --name cerca --restart unless-stopped -p 127.0.0.1:3000:3000 -v cerca-data:/data --env-file .env -e HOST=0.0.0.0 -e DATABASE_PATH=/data/cerca.sqlite cerca
 ```
 
+## WhatsApp
+
+La verificación del teléfono usa la API de WhatsApp Cloud de Meta.
+
+1. En Meta Business, crea una app de tipo «Business», agrega el producto WhatsApp y registra el número que enviará los códigos.
+2. En WhatsApp Manager crea una plantilla de categoría **Autenticación**, idioma español (México), con botón «Copiar código». Usa su nombre en `WHATSAPP_TEMPLATE`.
+3. Crea un usuario del sistema con permiso `whatsapp_business_messaging` y genera un token permanente: va en `WHATSAPP_TOKEN`. El identificador del número va en `WHATSAPP_PHONE_NUMBER_ID`.
+4. Reinicia el servidor. Desde ese momento, pasajeros y choferes deben verificar su teléfono; las cuentas anteriores lo harán al entrar.
+
+Cada código tiene un costo que Meta cobra por conversación de autenticación; revisa la tarifa vigente para México.
+
+## Mercado Pago
+
+1. En el panel de desarrolladores de Mercado Pago crea una aplicación de tipo «Pagos online» con Checkout Pro.
+2. Copia el **Access token de producción** en `MERCADOPAGO_ACCESS_TOKEN` y define `PUBLIC_ORIGIN` con tu dominio HTTPS: de ahí salen la página de regreso (`/pago`) y el aviso de pagos (`/api/payments/webhook`).
+3. En la aplicación de Mercado Pago, configura las notificaciones (webhooks) hacia `https://tu-dominio/api/payments/webhook` con el evento «Pagos».
+4. Elige el plazo de acreditación (al instante, 7 o 30 días) y pon su costo con IVA en **Central → Ajustes** («Pasarela con tarjeta»): se descuenta al chofer en cada viaje con tarjeta.
+
+Un pago solo se registra después de consultarlo a Mercado Pago: un aviso falso no marca un viaje como pagado. El dinero de los viajes con tarjeta llega a la cuenta del operador; la central lo liquida a cada chofer desde **Flota → Saldos**.
+
 ## Respaldos
 
-`scripts/backup.mjs` crea una copia coherente con el servidor en marcha, con permisos privados. Prográmalo a diario y copia el resultado fuera del servidor.
+`scripts/backup.mjs` crea una copia coherente de la base **y de los documentos** (INE, licencias, selfies), con el servidor en marcha y permisos privados. Prográmalo a diario y copia el resultado fuera del servidor: los documentos son datos personales, guárdalos cifrados.
 
 ```bash
 node --env-file=.env scripts/backup.mjs /ruta/de/respaldos
 ```
 
-Para restaurar: detén el servicio, sustituye el archivo de `DATABASE_PATH` por el respaldo (borra los archivos `-wal` y `-shm` si existen) y vuelve a iniciar. Ensaya la restauración al menos una vez.
+Para restaurar: detén el servicio, sustituye el archivo de `DATABASE_PATH` por el `cerca.sqlite` del respaldo (borra los archivos `-wal` y `-shm` si existen), copia la carpeta `documentos` a su lugar y vuelve a iniciar. Ensaya la restauración al menos una vez.
 
 ## Verificar
 

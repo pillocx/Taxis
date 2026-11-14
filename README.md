@@ -1,38 +1,48 @@
 # Cerca · Taxis de aquí
 
-Plataforma de taxis locales con tres aplicaciones conectadas: **pasajero**, **conductor** y **central**. Versión 1.0.0.
+Plataforma de taxis para la Zona Metropolitana de Pachuca. Versión 1.1.0.
 
-Backend Node sin dependencias npm de ejecución y base SQLite. La interfaz es una app web instalable (PWA) que también se empaqueta para Android.
+| Pieza | Para quién | Dónde |
+| --- | --- | --- |
+| APK **Cerca** | Pasajeros | `android/` (sabor `pasajero`) |
+| APK **Cerca Conductor** | Choferes y propietarios | `android/` (sabor `conductor`) |
+| **Central** (web) | Administración y operadores | `https://tu-dominio/central` |
+| Servidor | Todo lo anterior | `server.mjs` + `backend/` (Node, SQLite) |
 
-## Qué incluye
+Las APK muestran la app web del servidor y le añaden lo propio del teléfono: GPS y avisos en segundo plano, cámara para la selfie, selector de documentos y mapa nativo de Google (opcional). La administración es solo web.
+
+## Qué hace
 
 **Pasajero**
-- Recogida por GPS, por búsqueda de dirección o tocando el mapa.
-- Precio fijo antes de pedir; pago en efectivo al conductor.
-- Seguimiento del conductor en el mapa, placas y vehículo, PIN de inicio, chat, llamada, compartir viaje y SOS.
-- Cancelación sin costo antes de la asignación y durante el tiempo de cortesía; calificación al terminar.
+- Registro con verificación del teléfono por WhatsApp.
+- Recogida por GPS, búsqueda de dirección o toque en el mapa; precio fijo antes de pedir.
+- **Tabulador oficial**: si recogida y destino están en puntos del tabulador, se cobra su tarifa; si no, banderazo de $45 hasta 4 km y $4 por km adicional. Recargo nocturno de 20 % de 00:01 a 04:59.
+- Pago en **efectivo** o con **tarjeta** (Mercado Pago; la app nunca ve la tarjeta).
+- Unidad accesible (servicio Preferente) si se necesita.
+- Chofer en el mapa con tiempo estimado de llegada, placas, vehículo, PIN de inicio, chat, llamada, compartir viaje y SOS.
+- Cancelación gratis antes de asignar y 2 minutos después; luego, cargo configurable.
 
-**Conductor**
-- Conexión y desconexión de jornada; ofertas solo de viajes dentro de su radio, con cuenta regresiva.
-- Flujo guiado: llegar, validar PIN, navegar, finalizar, cobrar y calificar al pasajero.
-- Reporte de pasajero ausente tras el tiempo de espera; ganancias del día y de la semana.
+**Chofer**
+- Registro: dueño de su unidad, o chofer de la unidad de un propietario (se liga por placas y el propietario lo acepta).
+- Documentos personales: selfie con cámara en vivo, INE (frente y reverso), licencia y tarjetón. Selfie al iniciar jornada cada 12 horas.
+- Ofertas con cuenta regresiva, por **cercanía escalonada** (primero los 3 más cercanos, la ola crece cada 15 s); llegada, PIN, navegación, cobro, calificación del pasajero, pasajero ausente.
+- Ganancias del día y la semana, saldo con la plataforma (tarjeta a favor, comisión de efectivo en contra).
+- GPS y avisos de ofertas con la pantalla apagada (servicio de jornada de la APK).
 
-**Central**
-- Tablero con viajes, ingresos, comisión y conductores en línea; mapa en vivo.
-- Aprobación y suspensión de cuentas, códigos de recuperación de contraseña.
-- Tarifas configurables (banderazo, km, minuto, mínimo, recargo nocturno, cancelación, comisión, radio y tiempos).
-- Zonas de cobertura o restringidas, alertas SOS y de zona, cancelación de viajes y reporte CSV.
+**Propietario**
+- Registra sus unidades con tarjeta de circulación, concesión, póliza y foto.
+- Acepta o quita choferes; ve lo que produce cada unidad.
 
-**Plataforma**
-- Contraseñas con scrypt, sesiones revocables de 30 días, bloqueo por intentos fallidos, límites por IP.
-- Permisos por rol en cada operación, operaciones idempotentes, asignación de viajes en transacción.
-- CSP, HSTS, cabeceras de seguridad y archivos estáticos de lista cerrada.
-- Edición de perfil, cambio de contraseña y eliminación de cuenta; términos y aviso de privacidad.
-- Migración automática de bases creadas con la versión 0.7.
+**Central (web)**
+- Tablero: viajes, ventas, comisión y su reparto plataforma–gremio, choferes en línea y mapa en vivo.
+- Choferes, propietarios y pasajeros con búsqueda; revisión de documentos con rechazo por motivo; aprobación de choferes y unidades; suspensión; códigos de recuperación.
+- Tarifas, comisiones (porcentaje y fijo por viaje), reparto con el gremio, tabulador oficial, zonas de servicio, reglas de GPS.
+- Alertas SOS y de zona, saldos y liquidaciones de choferes, reporte CSV.
+- Cuentas de **operador**: operan la central sin acceso a tarifas ni dinero.
 
 ## Ejecutar
 
-Requiere **Node 22.13 o superior** (recomendado 24).
+Requiere **Node 22.13 o superior** (recomendado 24). Sin dependencias npm.
 
 ```bash
 cp .env.example .env
@@ -42,42 +52,27 @@ cp .env.example .env
 node --env-file=.env server.mjs
 ```
 
-Rutas: `/pasajero`, `/conductor` y `/central`.
-
-Crear la cuenta de la central una sola vez: completa `ADMIN_EMAIL` y `ADMIN_PASSWORD` en `.env`, ejecuta el comando y después borra ambas variables.
+Crear la cuenta administradora una sola vez (después borra `ADMIN_EMAIL` y `ADMIN_PASSWORD` de `.env`):
 
 ```bash
 node --env-file=.env backend/admin.mjs
 ```
 
-No existe una contraseña por defecto.
+Para probar sin cuentas de Meta ni de Mercado Pago, usa `NODE_ENV=development`, `VERIFY_DEMO=1` y `PAYMENTS_DEMO=1`: el código de WhatsApp aparece en pantalla y los pagos con tarjeta se simulan. Ambos se ignoran en producción.
 
-## Configuración
+## Configuración para operar
 
-Todas las variables están documentadas en [.env.example](.env.example). Las que conviene definir antes de abrir al público:
+Todas las variables están en [.env.example](.env.example). Imprescindibles antes de abrir al público:
 
-| Variable | Para qué |
-| --- | --- |
-| `PUBLIC_ORIGIN` | Dominio HTTPS de la app; activa HSTS. |
-| `TRUST_PROXY=1` | Si hay un proxy propio delante, para limitar por la IP real. |
-| `LEGAL_NAME`, `SUPPORT_PHONE`, `SUPPORT_EMAIL` | Aparecen en los textos legales y en la ayuda de la app. |
-| `CITY_NAME`, `MAP_CENTER` | Ciudad y centro inicial del mapa. |
-| `MAP_TILE_URL`, `GEOCODER_URL`, `ROUTING_URL` | Proveedores de mapa, direcciones y rutas. |
+| Qué | Variables | Guía |
+| --- | --- | --- |
+| Dominio HTTPS | `PUBLIC_ORIGIN`, `TRUST_PROXY=1` | [DEPLOY](docs/DEPLOY.md) |
+| WhatsApp | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_TEMPLATE` | [DEPLOY](docs/DEPLOY.md#whatsapp) |
+| Tarjeta | `MERCADOPAGO_ACCESS_TOKEN` | [DEPLOY](docs/DEPLOY.md#mercado-pago) |
+| Datos legales | `LEGAL_NAME`, `SUPPORT_PHONE`, `SUPPORT_EMAIL` | Términos y aviso de privacidad |
+| Escudo de Hidalgo | `STATE_EMBLEM` | Requiere autorización del Gobierno del Estado |
 
-### Mapa, direcciones y distancia
-
-- **Mapa:** Leaflet (incluido en `public/vendor`) con teselas de OpenStreetMap. Si defines `GOOGLE_MAPS_WEB_KEY`, la web usa Google Maps.
-- **Direcciones:** API compatible con Nominatim. El servidor hace las consultas, las guarda en caché y respeta el máximo de una por segundo.
-- **Distancia:** sin `ROUTING_URL` la tarifa usa la distancia en línea recta multiplicada por el «factor de calles» (1.3 por defecto, ajustable en la central). Con un servicio compatible con OSRM usa la distancia real por calles.
-
-Los servidores públicos de OpenStreetMap y Nominatim sirven para arrancar, pero su política de uso no admite tráfico comercial alto. Al crecer, contrata un proveedor de teselas y geocodificación (o aloja los tuyos) y cambia las tres URL.
-
-## Reglas del servicio
-
-- La tarifa es un **precio fijo** que se calcula al pedir. Valores iniciales: banderazo de $45 con 4 km incluidos y $4 por km adicional. Ajusta todo en **Central → Ajustes** y confirma que coincida con la tarifa autorizada.
-- Cancelar es gratis mientras no haya conductor y durante 2 minutos tras la asignación. Después, o si el conductor ya llegó, se registra el cargo de cancelación.
-- Si nadie acepta en 5 minutos, la búsqueda se cancela sola y sin cargo.
-- El cobro es en efectivo, directo al conductor. Los cargos por cancelación quedan **registrados**, no se cobran automáticamente.
+Después, en **Central → Ajustes**: importar el tabulador vigente y ubicar sus puntos, revisar tarifas, comisiones y reparto con el gremio, y crear las cuentas de operador.
 
 ## Pruebas
 
@@ -85,33 +80,29 @@ Los servidores públicos de OpenStreetMap y Nominatim sirven para arrancar, pero
 npm test
 ```
 
-Cubre el ciclo completo del viaje, despacho por cercanía, cancelaciones, tarifas y comisión, cuentas, migración, cercos, direcciones y rutas simuladas, y la capa HTTP.
+19 pruebas de servidor: viaje completo, despacho escalonado, cancelaciones, tarifas, tabulador, comisiones y reparto, pago con tarjeta (pasarela simulada), saldos, verificación por WhatsApp (API simulada), documentos, propietarios y choferes, operadores, migraciones y capa HTTP.
 
 ```bash
 npm run test:ui
 ```
 
-Recorre la app en tres navegadores móviles (pasajero, conductor y central) contra un servidor real. Requiere Playwright con Chromium.
+Recorre la app en navegadores móviles: registro con código y documentos, selfie con cámara simulada, aprobación, viaje en efectivo y con tarjeta, liquidación, propietario que acepta a un chofer y tabulador oficial. Requiere Playwright con Chromium. GitHub Actions corre ambas y compila las cuatro APK en cada cambio.
 
-## Operación
+## Capacidad medida
 
-- Despliegue con HTTPS, Docker y supervisión: [docs/DEPLOY.md](docs/DEPLOY.md).
-- Apps Android: [docs/ANDROID.md](docs/ANDROID.md).
-- Respaldo de la base con el servidor en marcha:
+Con 1,000 choferes conectados y 40 búsquedas simultáneas: 0.45 ms por consulta de estado y 0.04 ms por envío de ubicación. Con las consultas cada 3 segundos y la ubicación cada 5, eso ocupa menos de un tercio de un núcleo: **un servidor atiende los primeros 1,000 taxis**. Para 9,000 hay que migrar a Postgres, varias instancias y conexiones en tiempo real (ver [costos](docs/COSTOS.md)). Falta una prueba de carga con teléfonos reales antes de abrir.
 
-```bash
-node --env-file=.env scripts/backup.mjs
-```
+## Costos y modelo de negocio
 
-## Pendiente antes de operar con público
+Estimaciones de lanzamiento, operación, costo para el gremio y ganancia por viaje: [docs/COSTOS.md](docs/COSTOS.md).
 
-Esto no se resuelve con código de este repositorio y conviene tenerlo claro:
+## Pendiente que no es código
 
-- **Pago con tarjeta.** Solo hay efectivo. Requiere contratar una pasarela (Mercado Pago, Stripe, Conekta) e integrarla.
-- **Revisión legal.** Los términos y el aviso de privacidad son un punto de partida; un abogado debe revisarlos y completar la identidad y el domicilio del responsable.
-- **Permisos y tarifa oficial.** La app no valida tarjetón, licencia ni INE ante ninguna autoridad; la aprobación es una decisión de la central.
-- **Notificaciones con la app cerrada.** Los avisos funcionan con la app abierta. Las notificaciones push y el GPS en segundo plano requieren Firebase y un servicio nativo en Android.
-- **Recuperación de contraseña por correo o SMS.** Hoy la central entrega un código de un solo uso; el envío automático requiere un proveedor de mensajería.
-- **Emergencias.** El SOS avisa a la central; no contacta al 911 ni al C5.
-- **Escala.** SQLite en un solo servidor es adecuado para una operación local. No se han hecho pruebas de carga; para varias ciudades conviene migrar a Postgres.
-- **Publicación en tiendas.** Falta generar la firma de distribución, las fichas de Google Play y probar en dispositivos físicos.
+- Cuentas de **Meta (WhatsApp)** y **Mercado Pago** a nombre del operador, y la plantilla de WhatsApp aprobada.
+- **Revisión legal** de términos y aviso de privacidad; contrato entre gremio y plataforma.
+- **Tabulador**: cargar la versión oficial completa y ubicar sus puntos (la app trae el importador, no los datos).
+- **Autorización** para usar el escudo del Estado y, si aplica, registro ante la Secretaría de Movilidad y Transporte.
+- **Validación automática de identidad** (comparación facial con la INE): hoy la central compara la selfie con la INE a ojo. Para automatizarlo se contrata un proveedor (Truora, MetaMap, Incode, Nubarium) e integra su API.
+- **Botón de pánico al C5i**: el SOS avisa a la central; conectarlo al C5i requiere convenio con el Estado.
+- **Google Play**: cuenta de desarrollador, firma de distribución, ficha, declaración de ubicación en segundo plano y prueba en teléfonos reales.
+- **iPhone**: la web funciona en el navegador; una app para App Store es un proyecto aparte.

@@ -211,7 +211,7 @@ export function quoteBox(c) {
     return '<p class="muted">Elige recogida y destino para ver el precio.</p>';
   if (d.quoteError) return `<p class="notice">${esc(d.quoteError)}</p>`;
   if (!d.quote) return '<p class="muted">Calculando tarifa…</p>';
-  return `<div class="quote"><div><small>Tarifa del viaje · pago ${d.payment === "card" ? "con tarjeta" : "en efectivo"}</small><div class="price">${money(d.quote.amount)}</div></div><div class="quote-meta">${d.quote.km} km · ${d.quote.minutes} min aprox.${d.quote.night ? "<br>Incluye tarifa nocturna" : ""}</div></div><p class="muted">Precio fijo: es lo que pagas al llegar${d.payment === "card" ? ", desde la app" : ""}.</p>`;
+  return `<div class="quote"><div><small>Tarifa del viaje · pago ${d.payment === "card" ? "con tarjeta" : "en efectivo"}</small><div class="price">${money(d.quote.amount)}</div></div><div class="quote-meta">${d.quote.km} km · ${d.quote.minutes} min aprox.${d.quote.night ? "<br>Incluye tarifa nocturna (+20 %)" : ""}</div></div>${d.quote.source === "tabulador" ? `<p class="official">${icon("check")} Tarifa oficial del tabulador: ${esc(d.quote.from)} → ${esc(d.quote.to)}</p>` : ""}<p class="muted">Precio fijo: es lo que pagas al llegar${d.payment === "card" ? ", desde la app" : ""}.</p>`;
 }
 
 function placeField(c, kind, text) {
@@ -297,6 +297,7 @@ function passengerTrip(c, t) {
     d = t.driver;
   return `<section class="card sheet">
     <div class="status"><h2>${label(c, t.status)}</h2>${stepper(t.status)}</div>
+    ${t.eta ? `<p class="eta">${t.status === "active" ? `Llegas a tu destino en ~${t.eta} min` : `Llega por ti en ~${t.eta} min`}</p>` : ""}
     ${
       t.status === "requested"
         ? `<div class="searching"><div class="pulse"></div><p>Avisando a los conductores cercanos. Si nadie acepta en <strong data-until="${t.searchUntil}"></strong> cancelamos la búsqueda sin costo.</p></div>`
@@ -682,7 +683,7 @@ function adminHome(c) {
     pending = s.stats.pending,
     alerts = s.events.filter((e) => !e.resolved).length;
   return `<h1 class="page-title">Operación</h1>
-  <div class="stats"><div><small>Viajes hoy</small><strong>${s.stats.today.trips}</strong><span>${s.stats.cancelledToday} cancelados</span></div><div><small>Ingresos hoy</small><strong>${money(s.stats.today.fares)}</strong><span>Comisión ${money(s.stats.today.commission)}</span></div><div><small>Últimos 7 días</small><strong>${money(s.stats.week.fares)}</strong><span>${s.stats.week.trips} viajes</span></div><div><small>Conductores en línea</small><strong>${online}</strong><span>de ${s.stats.drivers} · ${s.trips.length} viaje${s.trips.length === 1 ? "" : "s"} en curso</span></div></div>
+  <div class="stats"><div><small>Viajes hoy</small><strong>${s.stats.today.trips}</strong><span>${s.stats.cancelledToday} cancelados</span></div><div><small>Ventas hoy</small><strong>${money(s.stats.today.fares)}</strong><span>Comisión ${money(s.stats.today.commission)}</span></div><div><small>Reparto de comisión hoy</small><strong>${money(s.stats.today.platform)}</strong><span>Plataforma · gremio ${money(s.stats.today.gremio)}</span></div><div><small>Últimos 7 días</small><strong>${money(s.stats.week.fares)}</strong><span>${s.stats.week.trips} viajes</span></div><div><small>Conductores en línea</small><strong>${online}</strong><span>de ${s.stats.drivers} · ${s.trips.length} viaje${s.trips.length === 1 ? "" : "s"} en curso</span></div></div>
   ${pending ? `<button class="banner" data-tab="flota">${icon("users")} ${pending} conductor${pending === 1 ? "" : "es"} por aprobar</button>` : ""}
   ${s.stats.vehiclesPending ? `<button class="banner" data-tab="flota">${icon("car")} ${s.stats.vehiclesPending} unidad${s.stats.vehiclesPending === 1 ? "" : "es"} por aprobar</button>` : ""}
   ${s.stats.unpaid ? `<div class="banner alert">${icon("card")} ${s.stats.unpaid} viaje${s.stats.unpaid === 1 ? "" : "s"} con tarjeta sin pagar</div>` : ""}
@@ -786,8 +787,11 @@ const TARIFF_FIELDS = [
   ["cancelFee", "Cargo por cancelación tardía ($)", "0.5"],
   ["cancelGraceSeconds", "Cancelación gratis tras asignar (s)", "1"],
   ["noShowSeconds", "Espera antes de «no llegó» (s)", "1"],
-  ["commissionPct", "Comisión de la plataforma (%)", "0.5"],
-  ["cardFeePct", "Costo de la pasarela en viajes con tarjeta (%)", "0.1"],
+  ["commissionPct", "Comisión de la plataforma (% por viaje)", "0.5"],
+  ["commissionFixed", "Comisión de la plataforma ($ fijos por viaje)", "0.5"],
+  ["gremioSharePct", "Parte de la comisión para el gremio (%)", "1"],
+  ["cardFeePct", "Pasarela con tarjeta (% con IVA)", "0.01"],
+  ["cardFeeFixed", "Pasarela con tarjeta ($ fijos con IVA)", "0.01"],
   ["searchRadiusKm", "Radio de búsqueda de conductores (km)", "0.5"],
   ["requestTimeoutSeconds", "Búsqueda máxima de conductor (s)", "1"],
   ["offerSeconds", "Vigencia de cada oferta (s)", "1"],
@@ -795,9 +799,36 @@ const TARIFF_FIELDS = [
   ["roadFactor", "Factor de calles sobre línea recta", "0.05"],
 ];
 
+function faresSection(c) {
+  const list = c.fares,
+    located = list ? list.filter((p) => p.lat != null) : [],
+    missing = list ? list.filter((p) => p.lat == null) : [];
+  return `<section class="card"><h2>Tabulador oficial</h2>
+    <p class="muted">Pega la matriz del tabulador vigente (Anexo Único de Movilidad): primera fila con «ORIGEN» y los destinos; después una fila por origen con sus tarifas. Puedes copiarla de Excel. Cuando la recogida y el destino caen en puntos del tabulador se cobra esa tarifa (con el recargo nocturno); fuera de ellos se usa la fórmula de banderazo y km.</p>
+    <form id="fares-import"><label>Matriz del tabulador<textarea name="text" rows="5" placeholder="ORIGEN,CENTRO (RELOJ MONUMENTAL),CENTRAL DE AUTOBUSES,…&#10;20 DE NOVIEMBRE,49,53,…"></textarea></label><button class="secondary full">Importar tabulador</button></form>
+    ${
+      !list
+        ? '<p class="muted">Cargando puntos…</p>'
+        : list.length
+          ? `<p class="muted"><strong>${list.length}</strong> puntos · ${located.length} ubicados en el mapa · ${missing.length} sin ubicar</p>
+    ${missing.length ? `<button class="primary full" data-ui="fares-geocode">Ubicar automáticamente los ${missing.length} puntos faltantes</button><p class="muted">Se buscan por nombre; revisa en el mapa los que queden mal ubicados.</p>` : ""}
+    <form id="fares-locate"><label>Ubicaciones exactas (nombre,latitud,longitud,radio en m)<textarea name="text" rows="3" placeholder="20 DE NOVIEMBRE,20.1234,-98.7456,600"></textarea></label><button class="secondary full">Guardar ubicaciones</button></form>
+    <details class="add-unit"><summary>Ver puntos (${list.length})</summary><div class="places-list">${list
+      .map(
+        (p) =>
+          `<div class="fare-row plain"><span>${esc(p.name)}<br><small>${p.lat == null ? "Sin ubicar" : `${p.lat.toFixed(4)}, ${p.lng.toFixed(4)} · ${p.radius} m${p.source === "auto" ? " · automático, revisar" : ""}`}</small></span><button class="small ${c.ui.placePick === p.id ? "primary" : ""}" data-place-pick="${p.id}">${c.ui.placePick === p.id ? "Toca el mapa" : "Ubicar en mapa"}</button></div>`,
+      )
+      .join("")}</div></details>
+    <button class="link danger-text full" data-ui="fares-clear">Borrar tabulador</button>`
+          : '<p class="muted">Aún no hay tabulador cargado: se cobra con la fórmula de banderazo y km.</p>'
+    }
+  </section>`;
+}
+
 function settings(c) {
   const s = c.state;
   return `<h1 class="page-title">Ajustes</h1>
+  ${faresSection(c)}
   <section class="card"><h2>Operadores de la central</h2><p class="muted">Cuentas para el personal que atiende la operación: monitorean viajes, aprueban conductores, revisan documentos y atienden alertas. No pueden cambiar tarifas, reglas ni liquidaciones.</p>
     <form id="staff" class="form-grid">${field("name", "Nombre", 'required minlength="2" maxlength="60"')}${field("email", "Correo", 'type="email" required')}${field("phone", "Teléfono", 'type="tel" maxlength="18"')}${field("password", "Contraseña inicial", 'type="password" required minlength="10" maxlength="128" autocomplete="new-password"')}<button class="secondary full">Crear operador</button></form>
   </section>

@@ -57,6 +57,8 @@ public class MainActivity extends Activity {
     private PermissionRequest cameraRequest;
     private ValueCallback<Uri[]> fileCallback;
     private boolean nativeLocationRequested;
+    /** Con la app a la vista, la interfaz ya envía la ubicación y consulta el viaje. */
+    static volatile boolean visible;
 
     @Override
     public void onCreate(Bundle saved) {
@@ -440,11 +442,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        visible = true;
         if (mapView != null) mapView.onResume();
     }
 
     @Override
     protected void onPause() {
+        visible = false;
         if (mapView != null) mapView.onPause();
         super.onPause();
     }

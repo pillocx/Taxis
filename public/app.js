@@ -76,6 +76,7 @@ let state = null,
   draw = [],
   quoteSeq = 0,
   history = null, // viajes terminados; se cargan al abrir «Actividad»
+  fares = null, // puntos del tabulador; se cargan al abrir «Ajustes»
   fleet = { view: "conductor", q: "", filter: "", data: null, balances: null };
 const ui = {
   auth: {
@@ -100,6 +101,7 @@ const context = () => ({
   pathRole,
   history,
   fleet,
+  fares,
   canNotify: "Notification" in window && Notification.permission === "default",
 });
 
@@ -196,15 +198,18 @@ function schedule() {
   const active = isActive(),
     delay = !state
       ? 1500
-      : active
+      : state.trip && OPEN.includes(state.trip.status)
         ? 2000
+        : active
+          ? 3000
         : state.user.role === "admin"
           ? 4000
           : 8000;
   timer = setTimeout(
     async () => {
-      // En segundo plano solo se consulta si hay algo en curso.
-      if (!document.hidden || active) await refresh();
+      // En segundo plano solo se consulta si hay algo en curso; en la APK
+      // de eso se encarga el servicio de jornada.
+      if (!document.hidden || (active && !window.CercaNative)) await refresh();
       schedule();
     },
     document.hidden ? Math.max(delay, 5000) : delay,
@@ -293,6 +298,15 @@ async function loadHistory() {
     history = [];
   }
   if (tab === "actividad") render();
+}
+
+async function loadFares() {
+  try {
+    fares = (await api("admin/fares")).places;
+  } catch (e) {
+    toast(e.message);
+  }
+  if (tab === "ajustes") render();
 }
 
 async function loadFleet() {
@@ -517,6 +531,9 @@ function syncMap() {
     key;
   if (latest) markers.push({ id: "me", ...latest, kind: "me", label: "" });
   if (role === "admin" && tab === "ajustes") {
+    for (const p of fares || [])
+      if (p.lat != null)
+        markers.push({ id: "f" + p.id, lat: p.lat, lng: p.lng, kind: "place", label: "", title: p.name });
     draw.forEach((p, i) =>
       markers.push({
         id: "v" + i,
@@ -578,6 +595,15 @@ function onMapClick(p) {
   if (!state) return;
   if (state.user.role === "admin") {
     if (tab !== "ajustes") return;
+    if (ui.placePick) {
+      const id = ui.placePick;
+      ui.placePick = null;
+      command("fares-locate", { id, lat: p.lat, lng: p.lng }).then((r) => {
+        if (r) toast("Punto ubicado");
+        loadFares();
+      });
+      return;
+    }
     if (ui.zoneShape === "circle") draw = [p];
     else if (draw.length < 80) draw.push(p);
     syncMap();
@@ -1157,6 +1183,33 @@ const actions = {
     )
       await command("unassign", {});
   },
+  async "fares-geocode"() {
+    let left = 1;
+    try {
+      while (left > 0) {
+        toast("Ubicando puntos del tabulador…");
+        const r = await api("admin/fares/geocode", {});
+        left = r.done ? r.left : 0;
+        await loadFares();
+      }
+      toast("Listo. Revisa en el mapa los puntos ubicados automáticamente.");
+    } catch (e) {
+      toast(e.message);
+    }
+  },
+  async "fares-clear"() {
+    if (
+      await ask({
+        title: "¿Borrar el tabulador?",
+        body: "Se cobrará con la fórmula de banderazo y km hasta que importes otro.",
+        confirm: "Borrar",
+        danger: true,
+      })
+    ) {
+      await command("fares-clear", {});
+      loadFares();
+    }
+  },
   async "otp-send"() {
     try {
       const r = await api("verify/send", {});
@@ -1192,8 +1245,17 @@ document.addEventListener("click", async (e) => {
     window.scrollTo(0, 0);
     if (tab === "actividad" && !history) loadHistory();
     if (tab === "flota") loadFleet();
+    if (tab === "ajustes") loadFares();
   } else if (d.upload) pickDocument(d.upload, d.vehicle);
   else if (d.unit) reviewUnit(d.unit);
+  else if (d.placePick) {
+    ui.placePick = ui.placePick === d.placePick ? null : d.placePick;
+    render();
+    if (ui.placePick) {
+      $("[data-map-slot]")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      toast("Toca el mapa en el lugar del punto");
+    }
+  }
   else if (d.link) {
     const accept = d.accept === "1";
     if (
@@ -1353,6 +1415,22 @@ document.addEventListener("submit", async (e) => {
       toast("¡Listo! Tu número quedó verificado");
     } catch (err) {
       toast(err.message);
+    }
+  } else if (f.id === "fares-import") {
+    const r = await command("fares-import", { text: d.text });
+    if (r) {
+      toast(`Tabulador importado: ${r.cells} tarifas${r.errors.length ? `, ${r.errors.length} celdas con error` : ""}`);
+      if (r.errors.length)
+        await ask({ title: "Celdas no importadas", body: r.errors.slice(0, 10).join(" · "), confirm: "Entendido", cancel: "" });
+      f.reset();
+      loadFares();
+    }
+  } else if (f.id === "fares-locate") {
+    const r = await command("fares-locate", { text: d.text });
+    if (r) {
+      toast(`${r.done} puntos ubicados${r.missing.length ? ` · no encontrados: ${r.missing.slice(0, 5).join(", ")}` : ""}`);
+      f.reset();
+      loadFares();
     }
   } else if (f.id === "link") {
     if (await command("link-request", { plate: d.plate }))

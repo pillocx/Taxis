@@ -18,7 +18,14 @@ import {
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fail, point, distance, inside, edgeDistance } from "./geo.mjs";
-import { defaultTariff, validateTariff, quote, dayStart } from "./fares.mjs";
+import {
+  defaultTariff,
+  validateTariff,
+  quote,
+  dayStart,
+  isNight,
+  localHour,
+} from "./fares.mjs";
 
 export { fail, point, distance, inside };
 
@@ -108,7 +115,7 @@ export function service(
  INSERT OR IGNORE INTO policy VALUES(1,'{"enforcePickup":false,"graceSeconds":20,"maxAccuracy":50,"margin":15}');`);
   function migrate() {
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    if (version >= 4) return;
+    if (version >= 6) return;
     const add = (table, column, type) => {
       const has = db.prepare(`PRAGMA table_info(${table})`)
         .all()
@@ -202,7 +209,13 @@ export function service(
         "UPDATE documents SET vehicle=? WHERE user=? AND kind IN ('circulation','vehicle')",
       ).run(vid, u.id);
     }
-    db.exec("PRAGMA user_version=4");
+    // Versión 5: tabulador oficial (matriz origen-destino por puntos).
+    db.exec(`CREATE TABLE IF NOT EXISTS fare_places(id TEXT PRIMARY KEY,name TEXT UNIQUE NOT NULL,lat REAL,lng REAL,radius INTEGER DEFAULT 700,source TEXT);
+ CREATE TABLE IF NOT EXISTS fare_matrix(origin TEXT REFERENCES fare_places(id),destination TEXT REFERENCES fare_places(id),amount REAL NOT NULL,PRIMARY KEY(origin,destination));
+ PRAGMA user_version=5`);
+    // Versión 6: el costo de la pasarela se separa de la comisión.
+    add("trips", "card_fee", "REAL DEFAULT 0");
+    db.exec("PRAGMA user_version=6");
   }
 
   // Sentencias preparadas una sola vez: cada consulta se repite miles de veces.
@@ -214,6 +227,18 @@ export function service(
   };
   // Configuración en memoria; se descarta al guardar cambios.
   let memo = {};
+  // Datos por usuario que cambian poco (ganancias, documentos): se guardan
+  // unos segundos para no recalcularlos en cada consulta periódica.
+  const cache = new Map();
+  const cached = (key, ttl, fn) => {
+    const hit = cache.get(key),
+      at = now();
+    if (hit && at - hit.at < ttl) return hit.value;
+    const value = fn();
+    cache.set(key, { at, value });
+    if (cache.size > 50000) cache.clear();
+    return value;
+  };
   migrate();
 
   const user = (id) => q("SELECT * FROM users WHERE id=?").get(id);
@@ -653,12 +678,19 @@ export function service(
       cash: t.cash || null,
       driver: party(driver, isAdmin || (isAssigned && u.id === row.passenger)),
       driverLocation: driver && isAssigned ? parse(driver.location) : null,
+      eta: null,
       passenger: {
         ...party(passenger, isAdmin || (isAssigned && u.id === row.driver)),
         count: t.passenger.count,
         reference: t.passenger.reference,
       },
     };
+    // Tiempo estimado: del chofer a la recogida, o al destino durante el viaje.
+    if (view.driverLocation && ["accepted", "active"].includes(row.status)) {
+      const target = row.status === "active" ? t.destination : t.pickup,
+        meters = distance(view.driverLocation, target) * tariff().roadFactor;
+      view.eta = Math.max(1, Math.ceil(meters / (25000 / 60)));
+    }
     if (u.role === "conductor" || isAdmin)
       view.commission = row.commission || 0;
     if (!full) return view;
@@ -722,42 +754,113 @@ export function service(
 
   /** Ofrece al conductor los viajes pendientes dentro de su radio. */
   function dispatch(u, loc, rate) {
-    const at = now();
-    q(
-      "UPDATE offers SET status='expired' WHERE driver=? AND expires<? AND status='pending'",
-    ).run(u.id, at);
-    const radius = rate.searchRadiusKm * 1000,
-      offer = q(
-        "INSERT INTO offers VALUES(?,?,'pending',?) ON CONFLICT(trip,driver) DO UPDATE SET status='pending',expires=excluded.expires WHERE offers.status='expired' AND offers.expires<?",
-      );
-    for (const row of q(
-        "SELECT id,payload FROM trips WHERE status='requested' ORDER BY created LIMIT 50",
-      )
-      .all())
-    {
-      const t = parse(row.payload);
+    const at = now(),
+      radius = rate.searchRadiusKm * 1000;
+    // Viajes en búsqueda con el orden de cercanía de los choferes libres.
+    // Se calcula una vez por segundo para todos.
+    const open = cached("requested", 1000, () => ranking(rate));
+    if (!open.length) return null;
+    const mine = new Map(
+      q("SELECT trip,status,expires FROM offers WHERE driver=? AND trip IN (SELECT id FROM trips WHERE status='requested')")
+        .all(u.id)
+        .map((o) => [o.trip, o]),
+    );
+    let best = null;
+    for (const t of open) {
       // Un viaje que pide unidad accesible solo va a unidades «Preferente».
       if (t.accessible && u.category !== "preferente") continue;
-      if (distance(loc, t.pickup) <= radius)
-        // Una oferta vencida se vuelve a ofrecer tras 30 s de pausa.
-        offer.run(row.id, u.id, at + rate.offerSeconds * 1000, at - 30000);
+      if (distance(loc, t.pickup) > radius) continue;
+      // Como Uber: primero los más cercanos; la ola crece cada 15 s.
+      const rank = t.rank.get(u.id);
+      if (rank === undefined || rank >= t.wave) continue;
+      const o = mine.get(t.id);
+      if (o?.status === "pending" && o.expires > at) {
+        best ??= t.id;
+        continue;
+      }
+      // Sin oferta, o vencida hace más de 30 s: se ofrece (de nuevo).
+      const stale = o && (o.status === "expired" || o.status === "pending") && o.expires < at - 30000;
+      if (!o || stale) {
+        q("INSERT OR REPLACE INTO offers VALUES(?,?,'pending',?)").run(
+          t.id,
+          u.id,
+          at + rate.offerSeconds * 1000,
+        );
+        best ??= t.id;
+      } else if (o.status === "pending" && o.expires <= at)
+        q("UPDATE offers SET status='expired' WHERE trip=? AND driver=?").run(t.id, u.id);
     }
-    return q(
-        "SELECT t.* FROM trips t JOIN offers o ON o.trip=t.id WHERE o.driver=? AND o.status='pending' AND o.expires>? AND t.status='requested' ORDER BY t.created LIMIT 1",
+    return best ? q("SELECT * FROM trips WHERE id=? AND status='requested'").get(best) : null;
+  }
+
+  /**
+   * Para cada viaje en búsqueda: el lugar que ocupa cada chofer libre por
+   * cercanía a la recogida, sin contar a quienes ya lo rechazaron.
+   */
+  function ranking(rate) {
+    const at = now(),
+      radius = rate.searchRadiusKm * 1000,
+      trips = q(
+        "SELECT id,payload FROM trips WHERE status='requested' ORDER BY created LIMIT 200",
+      ).all();
+    if (!trips.length) return [];
+    const busy = new Set(
+        q(`SELECT driver FROM trips WHERE status IN (${inList(ASSIGNED)})`)
+          .all()
+          .map((r) => r.driver),
+      ),
+      free = q(
+        "SELECT u.id,u.location,u.category FROM users u JOIN vehicles v ON v.id=u.vehicle_id WHERE u.role='conductor' AND u.online=1 AND u.approved=1 AND u.blocked=0 AND u.deleted=0 AND v.approved=1",
       )
-      .get(u.id, at);
+        .all()
+        .filter((d) => !busy.has(d.id))
+        .map((d) => ({ ...d, loc: freshLocation(d) }))
+        .filter((d) => d.loc),
+      rejected = new Set(
+        q(
+          "SELECT trip||'|'||driver k FROM offers WHERE status='rejected' AND trip IN (SELECT id FROM trips WHERE status='requested')",
+        )
+          .all()
+          .map((r) => r.k),
+      );
+    return trips.map((row) => {
+      const t = parse(row.payload),
+        since = t.searchSince || t.created,
+        order = free
+          .filter(
+            (d) =>
+              !rejected.has(row.id + "|" + d.id) &&
+              (!t.accessible || d.category === "preferente"),
+          )
+          .map((d) => ({ id: d.id, d: distance(d.loc, t.pickup) }))
+          .filter((x) => x.d <= radius)
+          .sort((a, b) => a.d - b.d);
+      return {
+        id: row.id,
+        pickup: t.pickup,
+        accessible: !!t.accessible,
+        rank: new Map(order.map((x, i) => [x.id, i])),
+        wave: 3 + 3 * Math.floor(Math.max(0, at - since) / 15000),
+      };
+    });
   }
 
   function totals(where, ...args) {
     const r = q(
-        `SELECT COUNT(*) trips,COALESCE(SUM(fare),0) fares,COALESCE(SUM(commission),0) commission FROM trips WHERE status='completed' AND ${where}`,
+        `SELECT COUNT(*) trips,COALESCE(SUM(fare),0) fares,COALESCE(SUM(commission),0) deducted,COALESCE(SUM(card_fee),0) fees FROM trips WHERE status='completed' AND ${where}`,
       )
       .get(...args);
+    // «commission» es el ingreso de la plataforma; «cardFees» lo cobra la pasarela.
+    const commission = round2(r.deducted - r.fees),
+      gremio = round2((commission * tariff().gremioSharePct) / 100);
     return {
       trips: r.trips,
       fares: round2(r.fares),
-      commission: round2(r.commission),
-      net: round2(r.fares - r.commission),
+      commission,
+      cardFees: round2(r.fees),
+      net: round2(r.fares - r.deducted),
+      gremio,
+      platform: round2(commission - gremio),
     };
   }
 
@@ -910,11 +1013,11 @@ export function service(
         const loc = freshLocation(u);
         if (!current && u.approved && u.online && loc)
           current = dispatch(u, loc, rate);
-        extra.earnings = {
+        extra.earnings = cached("earn:" + id, 15000, () => ({
           today: totals("driver=? AND finished>=?", id, today),
           week: totals("driver=? AND finished>=?", id, today - 6 * 86400000),
           balance: balance(id),
-        };
+        }));
       }
       let trip = current ? tripView(current, u, true) : null;
       if (trip?.status === "requested" && u.role === "conductor") {
@@ -939,8 +1042,10 @@ export function service(
       extra.last = lastRow ? tripView(lastRow, u) : null;
       if (!lite && !staff(u)) extra.history = history(id);
       if (u.role === "conductor") {
-        extra.verification = verification(u);
-        if (!lite || q("SELECT 1 FROM vehicles WHERE owner=?").get(id))
+        extra.verification = lite
+          ? cached("ver:" + id, 10000, () => verification(u))
+          : verification(u);
+        if (!lite || cached("owns:" + id, 30000, () => !!q("SELECT 1 FROM vehicles WHERE owner=?").get(id)))
           extra.owned = ownerPanel(id);
       }
       if (u.role === "propietario") extra.owned = ownerPanel(id);
@@ -1068,7 +1173,107 @@ export function service(
     }
   }
 
+  /** Punto del tabulador más cercano que contiene la coordenada. */
+  function farePlace(p) {
+    let best = null;
+    for (const place of (memo.places ??= q(
+      "SELECT * FROM fare_places WHERE lat IS NOT NULL AND id IN (SELECT origin FROM fare_matrix UNION SELECT destination FROM fare_matrix)",
+    ).all())) {
+      const d = distance(p, place);
+      if (d <= place.radius && (!best || d < best.d)) best = { ...place, d };
+    }
+    return best;
+  }
+
+  /** Tarifa del tabulador entre dos puntos, si ambos están en él. */
+  function tabulated(pickup, destination, rate) {
+    const a = farePlace(pickup),
+      b = farePlace(destination);
+    if (!a || !b || a.id === b.id) return null;
+    const row =
+      q("SELECT amount FROM fare_matrix WHERE origin=? AND destination=?").get(a.id, b.id) ||
+      q("SELECT amount FROM fare_matrix WHERE origin=? AND destination=?").get(b.id, a.id);
+    if (!row) return null;
+    const night = rate.nightPct > 0 && isNight(rate, localHour(now(), timeZone));
+    return {
+      amount: Math.round(row.amount * (night ? 1 + rate.nightPct / 100 : 1)),
+      km: Math.round((distance(pickup, destination) * rate.roadFactor) / 100) / 10,
+      minutes: Math.max(1, Math.round((distance(pickup, destination) * rate.roadFactor) / (25000 / 60))),
+      night,
+      source: "tabulador",
+      from: a.name,
+      to: b.name,
+    };
+  }
+
+  /**
+   * Importa el tabulador: primera fila «ORIGEN,destino1,destino2…» y una fila
+   * por origen con sus tarifas. Celdas vacías se ignoran.
+   */
+  function importFares(text) {
+    const rows = String(text || "")
+      .replace(/\r/g, "")
+      .split("\n")
+      .map((line) => line.split(/[,;\t]/).map((c) => c.trim().replace(/^"|"$/g, "")))
+      .filter((r) => r.some(Boolean));
+    if (rows.length < 2 || rows[0].length < 2)
+      throw fail(400, "Pega la tabla con encabezado: ORIGEN y los destinos");
+    const name = (x) => clean(x, 80).toUpperCase().replace(/\s+/g, " ");
+    const destinations = rows[0].slice(1).map(name);
+    if (destinations.some((d) => !d)) throw fail(400, "Hay un destino sin nombre en el encabezado");
+    const placeId = (n) => {
+      const found = q("SELECT id FROM fare_places WHERE name=?").get(n);
+      if (found) return found.id;
+      const id = randomUUID();
+      q("INSERT INTO fare_places(id,name,source) VALUES(?,?,NULL)").run(id, n);
+      return id;
+    };
+    let cells = 0;
+    const errors = [];
+    transaction(() => {
+      const ids = destinations.map(placeId);
+      rows.slice(1).forEach((r, i) => {
+        const origin = name(r[0]);
+        if (!origin) return;
+        const from = placeId(origin);
+        r.slice(1, ids.length + 1).forEach((cell, j) => {
+          if (!cell) return;
+          const amount = Number(cell.replace(/[$\s]/g, ""));
+          if (!Number.isFinite(amount) || amount <= 0 || amount > 5000)
+            return errors.push(`Fila ${i + 2}, ${destinations[j]}: «${cell}»`);
+          q("INSERT OR REPLACE INTO fare_matrix VALUES(?,?,?)").run(from, ids[j], amount);
+          cells++;
+        });
+      });
+      if (errors.length > 20) throw fail(400, "Demasiadas celdas inválidas: " + errors.slice(0, 5).join("; "));
+    });
+    memo = {};
+    return { cells, errors, places: q("SELECT COUNT(*) n FROM fare_places").get().n };
+  }
+
+  /** Ubicación de un punto del tabulador (desde CSV, mapa o geocodificador). */
+  function locatePlace({ name, id, lat, lng, radius, source = "central" }) {
+    const place = id
+      ? q("SELECT * FROM fare_places WHERE id=?").get(id)
+      : q("SELECT * FROM fare_places WHERE name=?").get(clean(name, 80).toUpperCase().replace(/\s+/g, " "));
+    if (!place) throw fail(404, "Punto no encontrado: " + (name || id));
+    const p = point({ lat: Number(lat), lng: Number(lng) }),
+      r = Math.round(Number(radius) || place.radius || 700);
+    if (r < 100 || r > 5000) throw fail(400, "Radio de 100 a 5000 m");
+    q("UPDATE fare_places SET lat=?,lng=?,radius=?,source=? WHERE id=?").run(p.lat, p.lng, r, source, place.id);
+    memo = {};
+    return place.id;
+  }
+
+  function farePlaces() {
+    return q(
+      "SELECT p.*,(SELECT COUNT(*) FROM fare_matrix m WHERE m.origin=p.id OR m.destination=p.id) cells FROM fare_places p ORDER BY lat IS NOT NULL, name",
+    ).all();
+  }
+
   function fareFor(pickup, destination, rate, route) {
+    const official = tabulated(pickup, destination, rate);
+    if (official) return official;
     const trusted =
         route &&
         Number.isFinite(route.meters) &&
@@ -1337,6 +1542,32 @@ export function service(
           JSON.stringify(validateTariff(d)),
         );
         memo = {};
+      } else if (action === "fares-import") {
+        owner();
+        result = { ok: true, ...importFares(d.text) };
+      } else if (action === "fares-locate") {
+        owner();
+        // Una ubicación o varias: «nombre,lat,lng[,radio]» por línea.
+        if (typeof d.text === "string") {
+          let done = 0;
+          const missing = [];
+          for (const line of d.text.replace(/\r/g, "").split("\n")) {
+            const [n, la, ln, r] = line.split(/[,;\t]/).map((x) => x.trim());
+            if (!n || !Number.isFinite(Number(la))) continue;
+            try {
+              locatePlace({ name: n, lat: la, lng: ln, radius: r });
+              done++;
+            } catch {
+              missing.push(n);
+            }
+          }
+          result = { ok: true, done, missing };
+        } else locatePlace(d);
+      } else if (action === "fares-clear") {
+        owner();
+        q("DELETE FROM fare_matrix").run();
+        q("DELETE FROM fare_places").run();
+        memo = {};
       } else if (action === "resolve") {
         admin();
         q("UPDATE events SET resolved=1 WHERE id=?").run(d.id);
@@ -1550,6 +1781,7 @@ export function service(
           isDriver = row.driver === id,
           rate = tariff();
         let commission = row.commission || 0,
+          cardFee = row.card_fee || 0,
           finished = row.finished,
           method = row.method || "cash";
         if (action === "accept" || action === "reject") {
@@ -1628,12 +1860,14 @@ export function service(
             t.status = "completed";
             t.finished = finished = at;
             t.seconds = Math.floor((t.finished - t.started) / 1000);
-            // Con tarjeta, el costo de la pasarela se descuenta al conductor.
+            // Comisión de la plataforma (porcentaje más fijo por viaje) y, con
+            // tarjeta, el costo de la pasarela; ambos se descuentan al chofer.
+            cardFee =
+              method === "card"
+                ? round2((t.estimate * rate.cardFeePct) / 100 + rate.cardFeeFixed)
+                : 0;
             commission = round2(
-              (t.estimate *
-                (rate.commissionPct +
-                  (method === "card" ? rate.cardFeePct : 0))) /
-                100,
+              (t.estimate * rate.commissionPct) / 100 + rate.commissionFixed + cardFee,
             );
           } else if (action === "cancel") {
             if (
@@ -1718,7 +1952,10 @@ export function service(
             if (method === "card") {
               // El pasajero terminó pagando en efectivo.
               method = t.payment = "cash";
-              commission = round2((t.estimate * rate.commissionPct) / 100);
+              cardFee = 0;
+              commission = round2(
+                (t.estimate * rate.commissionPct) / 100 + rate.commissionFixed,
+              );
             }
             if (!Number.isFinite(d.amount) || d.amount < t.estimate)
               throw fail(400, "El efectivo recibido no cubre la tarifa");
@@ -1736,16 +1973,18 @@ export function service(
         // Rechazar una oferta no modifica el viaje.
         if (action !== "reject")
           q(
-            "UPDATE trips SET status=?,payload=?,commission=?,finished=?,method=? WHERE id=?",
+            "UPDATE trips SET status=?,payload=?,commission=?,finished=?,method=?,card_fee=? WHERE id=?",
           ).run(
             t.status,
             JSON.stringify(t),
             commission,
             finished,
             method,
+            cardFee,
             row.id,
           );
       }
+      if (!["location", "quote"].includes(action)) cache.clear();
       if (key && !volatile && result.ok)
         q(
           "INSERT INTO requests(owner,key,fingerprint,result,created) VALUES(?,?,?,?,?)",
@@ -1846,6 +2085,7 @@ export function service(
         car?.id ?? null,
       );
     });
+    cache.clear();
     return { id, kind, status: kind === "shift" ? "approved" : "pending" };
   }
 
@@ -1925,6 +2165,7 @@ export function service(
       q(
         "UPDATE users SET phone_verified=1,otp_hash=NULL,otp_expires=NULL WHERE id=?",
       ).run(userId);
+      cache.clear();
       return { ok: true };
     });
   }
@@ -2068,6 +2309,8 @@ export function service(
     saveCheckout,
     confirmPayment,
     upload,
+    farePlaces,
+    locatePlace,
     readDocument,
     reviewDocuments,
     otpIssue,

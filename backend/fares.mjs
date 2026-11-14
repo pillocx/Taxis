@@ -17,8 +17,12 @@ export const defaultTariff = {
   cancelGraceSeconds: 120, // cancelación gratis tras la asignación
   noShowSeconds: 300, // espera antes de reportar pasajero ausente
   roadFactor: 1.3, // distancia recta → calles, sin servicio de rutas
-  commissionPct: 0, // comisión de la plataforma sobre cada viaje
-  cardFeePct: 4.2, // costo de la pasarela en viajes con tarjeta
+  commissionPct: 0, // comisión de la plataforma: porcentaje de cada viaje
+  commissionFixed: 0, // comisión de la plataforma: pesos fijos por viaje
+  gremioSharePct: 0, // parte de la comisión que corresponde al gremio
+  // Costo de Mercado Pago con acreditación inmediata: 3.49 % + $4, más IVA.
+  cardFeePct: 4.05,
+  cardFeeFixed: 4.64,
   searchRadiusKm: 6, // radio para ofrecer viajes a conductores
   requestTimeoutSeconds: 300, // búsqueda máxima de conductor
   offerSeconds: 45, // vigencia de cada oferta
@@ -39,7 +43,10 @@ const ranges = {
   noShowSeconds: [60, 1800],
   roadFactor: [1, 2.5],
   commissionPct: [0, 50],
+  commissionFixed: [0, 100],
+  gremioSharePct: [0, 100],
   cardFeePct: [0, 15],
+  cardFeeFixed: [0, 20],
   searchRadiusKm: [0.5, 50],
   requestTimeoutSeconds: [60, 1800],
   offerSeconds: [15, 120],

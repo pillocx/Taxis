@@ -329,6 +329,31 @@ try {
   await owner.context().close();
   await hired.context().close();
 
+  // Tabulador oficial: la central lo importa y el pasajero ve la tarifa oficial.
+  await admin.click("[data-tab=ajustes]");
+  await admin.waitForSelector("#fares-import");
+  await admin.fill(
+    "#fares-import textarea",
+    "ORIGEN,CENTRO (RELOJ MONUMENTAL),CENTRAL DE AUTOBUSES\n20 DE NOVIEMBRE,49,53\nACAYUCA,117,101",
+  );
+  await admin.click("#fares-import button");
+  await admin.waitForSelector("#toast.show:has-text('Tabulador importado: 4 tarifas')");
+  await admin.fill(
+    "#fares-locate textarea",
+    "20 DE NOVIEMBRE,20.12,-98.74,600\nCENTRO (RELOJ MONUMENTAL),20.1267,-98.7325,500",
+  );
+  await admin.click("#fares-locate button");
+  await admin.waitForSelector("#toast.show:has-text('2 puntos ubicados')");
+  await shot(admin, "29-central-tabulador");
+  await passenger.click("[data-tab=inicio]");
+  await passenger.click("[data-ui=gps-pickup]");
+  await passenger.fill("[data-search=destination] input", "reloj");
+  await passenger.press("[data-search=destination] input", "Enter");
+  await passenger.click("[data-result]");
+  await passenger.waitForSelector(".official");
+  assert.equal((await passenger.textContent("#quote .price")).trim(), "$49");
+  await shot(passenger, "30-pasajero-tabulador");
+
   for (const [page, name] of [
     [passenger, "pasajero"],
     [driver, "conductor"],
@@ -337,7 +362,7 @@ try {
     await noOverflow(page, name);
   assert.deepEqual(errors, []);
   console.log(
-    "OK: registro, aprobación, GPS, búsqueda, cotización, oferta, PIN, chat, cobro en efectivo y con tarjeta, saldos, calificación, cancelación, tarifas, SOS y propietario con chofer. Sin errores de JavaScript.",
+    "OK: registro, aprobación, GPS, búsqueda, cotización, oferta, PIN, chat, cobro en efectivo y con tarjeta, saldos, calificación, cancelación, tarifas, SOS, propietario con chofer y tabulador oficial. Sin errores de JavaScript.",
   );
 } finally {
   await browser.close();

@@ -299,6 +299,18 @@ test("tarifa configurable, recargo nocturno y comisión", () => {
       [earnings.fares, earnings.commission, earnings.net],
       [60, 6, 54],
     );
+    // Comisión fija por viaje y reparto con el gremio.
+    s.command(d.id, "cash", { tripId, amount: 60 });
+    s.command(admin.id, "tariff", {
+      ...defaultTariff,
+      commissionPct: 0,
+      commissionFixed: 3,
+      gremioSharePct: 40,
+    });
+    const second = ride(s, p, d);
+    s.command(d.id, "cash", { tripId: second, amount: 50 });
+    const split = s.snapshot(admin.id, { lite: true }).stats.today;
+    assert.deepEqual([split.commission, split.gremio, split.platform], [9, 3.6, 5.4]);
     assert.throws(
       () =>
         s.command(p.id, "request", {
@@ -668,7 +680,7 @@ test("HTTP: páginas, cabeceras, registro, sesión, permisos y reporte", async (
     assert.doesNotMatch(await (await fetch(base + "/terminos")).text(), /\{\{/);
     assert.deepEqual(await (await fetch(base + "/health")).json(), {
       ok: true,
-      version: "1.0.0",
+      version: "1.1.0",
     });
     const config = await (await fetch(base + "/config")).json();
     assert.equal(config.city, "Pachuca");
@@ -808,6 +820,7 @@ test("pago con tarjeta, cambio a efectivo, saldos y liquidación", () => {
       ...defaultTariff,
       commissionPct: 10,
       cardFeePct: 4,
+      cardFeeFixed: 0,
     });
     assert.throws(
       () => s.command(p.id, "request", { ...payload, payment: "card" }),
@@ -1388,5 +1401,88 @@ test("migración: los conductores anteriores conservan su unidad", () => {
   } finally {
     s.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("tabulador oficial: importación, ubicación de puntos, tarifa y recargo nocturno", () => {
+  const { s, admin, account, clock } = world();
+  try {
+    const p = account("pasajero", "p@example.test");
+    const csv = [
+      "ORIGEN,CENTRO (RELOJ MONUMENTAL),CENTRAL DE AUTOBUSES",
+      "20 de Noviembre,$49.00,$53.00",
+      "Acayuca,117,101",
+      "Central de Autobuses,45,",
+      "Mal,abc,",
+    ].join("\n");
+    assert.throws(() => s.command(p.id, "fares-import", { text: csv }), status(403));
+    const r = s.command(admin.id, "fares-import", { text: csv });
+    assert.equal(r.cells, 5);
+    assert.equal(r.errors.length, 1);
+    assert.throws(() => s.command(admin.id, "fares-import", { text: "solo una fila" }), status(400));
+
+    // Sin ubicación, el tabulador no aplica: se usa la fórmula.
+    assert.equal(s.command(p.id, "quote", payload).quote.source, "estimate");
+    const located = s.command(admin.id, "fares-locate", {
+      text: [
+        "20 DE NOVIEMBRE,20.12,-98.74,500",
+        "Centro (Reloj Monumental),20.13,-98.73",
+        "No existe,20,-98",
+      ].join("\n"),
+    });
+    assert.deepEqual([located.done, located.missing], [2, ["No existe"]]);
+    const q1 = s.command(p.id, "quote", payload).quote;
+    assert.deepEqual(
+      [q1.amount, q1.source, q1.from, q1.to],
+      [49, "tabulador", "20 DE NOVIEMBRE", "CENTRO (RELOJ MONUMENTAL)"],
+    );
+    // En sentido contrario se usa la misma celda si no hay otra.
+    const back = s.command(p.id, "quote", {
+      ...payload,
+      pickup: payload.destination,
+      destination: payload.pickup,
+    }).quote;
+    assert.equal(back.amount, 49);
+    // 20 % de 00:00 a 05:00: $49 → $59.
+    clock.at = Date.UTC(2026, 0, 15, 8);
+    assert.equal(s.command(p.id, "quote", payload).quote.amount, 59);
+    const { tripId } = s.command(p.id, "request", payload);
+    assert.equal(s.snapshot(p.id).trip.estimate, 59);
+    s.command(p.id, "cancel", { tripId });
+
+    assert.equal(s.farePlaces().length, 5);
+    s.command(admin.id, "fares-clear", {});
+    assert.equal(s.command(p.id, "quote", payload).quote.source, "estimate");
+  } finally {
+    s.close();
+  }
+});
+
+test("despacho escalonado: primero los 3 más cercanos, luego se amplía; tiempo estimado", () => {
+  const { s, account, driver, wait } = world();
+  try {
+    const p = account("pasajero", "p@example.test");
+    // Cinco choferes a 0.5, 1, 1.5, 2 y 2.5 km de la recogida.
+    const ds = [1, 2, 3, 4, 5].map((i) =>
+      driver(`d${i}@example.test`, { lat: payload.pickup.lat + 0.0045 * i, lng: payload.pickup.lng }),
+    );
+    const { tripId } = s.command(p.id, "request", payload);
+    const offered = () => ds.map((d) => s.snapshot(d.id).trip?.id === tripId);
+    assert.deepEqual(offered(), [true, true, true, false, false]);
+    // Si el más cercano rechaza, entra el siguiente.
+    s.command(ds[0].id, "reject", { tripId });
+    wait(1.1);
+    assert.deepEqual(offered(), [false, true, true, true, false]);
+    // A los 15 s la ola crece y llega a todos.
+    wait(15);
+    for (const d of ds) s.command(d.id, "location", { ...s.snapshot(d.id).location, accuracy: 5 });
+    assert.deepEqual(offered(), [false, true, true, true, true]);
+    // El pasajero ve en cuánto llega su chofer.
+    s.command(ds[1].id, "accept", { tripId });
+    const eta = s.snapshot(p.id).trip.eta;
+    assert.ok(eta >= 1 && eta <= 5, "≈1 km: " + eta);
+  } finally {
+    s.close();
   }
 });

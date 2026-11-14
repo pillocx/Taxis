@@ -8,7 +8,7 @@ import { places } from "./backend/places.mjs";
 import { payments } from "./backend/payments.mjs";
 import { whatsapp } from "./backend/whatsapp.mjs";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 const PUBLIC = fileURLToPath(new URL("./public/", import.meta.url));
 const TYPES = {
   html: "text/html; charset=utf-8",
@@ -409,6 +409,25 @@ export function createApp({
           offset: url.searchParams.get("offset") || 0,
         }),
       );
+    }
+    if (path === "/api/admin/fares" && method === "GET") {
+      if (!isStaff) throw fail(403, "Solo central");
+      return send(200, { places: store.farePlaces() });
+    }
+    if (path === "/api/admin/fares/geocode" && method === "POST") {
+      // Ubica automáticamente hasta 10 puntos por llamada (1 consulta por segundo).
+      if (user.role !== "admin") throw fail(403, "Solo la administración");
+      const missing = store.farePlaces().filter((p) => p.lat == null);
+      let done = 0;
+      const failed = [];
+      for (const place of missing.slice(0, 10)) {
+        const [hit] = await geo.search(`${place.name}, ${settings.city}`);
+        if (hit) {
+          store.locatePlace({ id: place.id, lat: hit.lat, lng: hit.lng, source: "auto" });
+          done++;
+        } else failed.push(place.name);
+      }
+      return send(200, { done, failed, left: missing.length - done - failed.length });
     }
     if (path === "/api/admin/balances" && method === "GET") {
       if (user.role !== "admin") throw fail(403, "Solo la administración");
