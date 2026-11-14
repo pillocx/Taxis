@@ -1,0 +1,53 @@
+name: Desplegar
+# Instala o actualiza Cerca en el servidor. Se ejecuta a mano desde
+# Actions → Desplegar → Run workflow. Necesita estos secretos del repositorio:
+#   DEPLOY_HOST     IP del droplet
+#   DEPLOY_SSH_KEY  Llave privada SSH con acceso como root al droplet
+#   ADMIN_EMAIL, ADMIN_PASSWORD  Cuenta administradora (solo la primera vez)
+# y, opcional, la variable DOMINIO si ya tienes dominio apuntado al droplet.
+on:
+  workflow_dispatch:
+concurrency: desplegar
+jobs:
+  servidor:
+    runs-on: ubuntu-latest
+    env:
+      HOST: ${{ secrets.DEPLOY_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pruebas antes de desplegar
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm test
+      - name: Acceso SSH
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "$HOST" ] || [ -z "$KEY" ]; then
+            echo "::error::Faltan los secretos DEPLOY_HOST y DEPLOY_SSH_KEY"; exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -T 15 -H "$HOST" >> ~/.ssh/known_hosts
+          printf 'Host servidor\n  HostName %s\n  User root\n  IdentityFile ~/.ssh/id_deploy\n  ServerAliveInterval 30\n' "$HOST" > ~/.ssh/config
+      - name: Copiar el código
+        run: rsync -az --delete --exclude .git --exclude android ./ servidor:/root/cerca-src/
+      - name: Instalar o actualizar
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          DOMINIO: ${{ vars.DOMINIO }}
+        # Los secretos viajan por la entrada estándar, no en la línea de comandos.
+        run: |
+          printf 'export ADMIN_EMAIL=%q ADMIN_PASSWORD=%q DOMINIO=%q\nbash /root/cerca-src/deploy/instalar.sh\n' \
+            "$ADMIN_EMAIL" "$ADMIN_PASSWORD" "$DOMINIO" | ssh servidor bash -s
+      - name: Comprobar en línea
+        run: |
+          ORIGEN=$(ssh servidor "sed -n 's#^PUBLIC_ORIGIN=##p' /etc/cerca/cerca.env")
+          for i in $(seq 1 30); do
+            if curl -fsS "$ORIGEN/health"; then echo; echo "En línea: $ORIGEN/central"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::$ORIGEN/health no responde"; exit 1

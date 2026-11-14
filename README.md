@@ -40,6 +40,10 @@ Las APK muestran la app web del servidor y le añaden lo propio del teléfono: G
 - Alertas SOS y de zona, saldos y liquidaciones de choferes, reporte CSV.
 - Cuentas de **operador**: operan la central sin acceso a tarifas ni dinero.
 
+## Piloto en un servidor
+
+Guía completa para DigitalOcean, con el droplet recomendado, despliegue en un clic desde GitHub y plan del piloto: [docs/PILOTO.md](docs/PILOTO.md). El instalador es `deploy/instalar.sh`.
+
 ## Ejecutar
 
 Requiere **Node 22.13 o superior** (recomendado 24). Sin dependencias npm.
