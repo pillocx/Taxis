@@ -25,6 +25,7 @@ const round2 = (x) => Math.round(x * 100) / 100;
 
 const OPEN = ["requested", "accepted", "arrived", "active"];
 const ASSIGNED = ["accepted", "arrived", "active"];
+const CATEGORIES = ["basico", "plus", "premium", "preferente"];
 const inList = (list) => list.map((x) => `'${x}'`).join(",");
 
 const SESSION_MS = 30 * 86400000;
@@ -55,14 +56,11 @@ export function service(
  CREATE TABLE IF NOT EXISTS requests(owner TEXT,key TEXT,fingerprint TEXT,result TEXT,PRIMARY KEY(owner,key));
  CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY,payload TEXT);
  INSERT OR IGNORE INTO policy VALUES(1,'{"enforcePickup":false,"graceSeconds":20,"maxAccuracy":50,"margin":15}');`);
-  migrate();
-
   function migrate() {
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    if (version >= 2) return;
+    if (version >= 3) return;
     const add = (table, column, type) => {
-      const has = db
-        .prepare(`PRAGMA table_info(${table})`)
+      const has = db.prepare(`PRAGMA table_info(${table})`)
         .all()
         .some((c) => c.name === column);
       if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
@@ -89,23 +87,42 @@ export function service(
  CREATE INDEX IF NOT EXISTS events_owner ON events(owner,created);
  CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user);`);
     // Viajes anteriores a la versión 2: completar columnas de reporte.
-    for (const row of db
-      .prepare("SELECT id,payload FROM trips WHERE fare IS NULL")
+    for (const row of q("SELECT id,payload FROM trips WHERE fare IS NULL")
       .all()) {
       const t = parse(row.payload);
-      db.prepare("UPDATE trips SET fare=?,finished=? WHERE id=?").run(
+      q("UPDATE trips SET fare=?,finished=? WHERE id=?").run(
         t.estimate ?? 0,
         t.finished ?? null,
         row.id,
       );
     }
-    db.prepare("INSERT OR IGNORE INTO policy VALUES(2,?)").run(
+    q("INSERT OR IGNORE INTO policy VALUES(2,?)").run(
       JSON.stringify(defaultTariff),
     );
-    db.exec("PRAGMA user_version=2");
+    // Versión 3: forma de pago, cobros con tarjeta y liquidaciones.
+    add("trips", "method", "TEXT DEFAULT 'cash'");
+    add("trips", "paid", "INTEGER");
+    add("users", "category", "TEXT");
+    db.exec(`UPDATE trips SET method='cash' WHERE method IS NULL;
+ CREATE TABLE IF NOT EXISTS payouts(id TEXT PRIMARY KEY,driver TEXT REFERENCES users(id),amount REAL NOT NULL,note TEXT,created INTEGER);
+ CREATE INDEX IF NOT EXISTS payouts_driver ON payouts(driver);
+ CREATE INDEX IF NOT EXISTS trips_finished ON trips(status,finished);
+ CREATE INDEX IF NOT EXISTS users_role ON users(role,deleted,created);
+ PRAGMA user_version=3`);
   }
 
-  const user = (id) => db.prepare("SELECT * FROM users WHERE id=?").get(id);
+  // Sentencias preparadas una sola vez: cada consulta se repite miles de veces.
+  const statements = new Map();
+  const q = (sql) => {
+    let statement = statements.get(sql);
+    if (!statement) statements.set(sql, (statement = db.prepare(sql)));
+    return statement;
+  };
+  // Configuración en memoria; se descarta al guardar cambios.
+  let memo = {};
+  migrate();
+
+  const user = (id) => q("SELECT * FROM users WHERE id=?").get(id);
   const rating = (u) =>
     u.rating_count
       ? Math.round((u.rating_sum / u.rating_count) * 10) / 10
@@ -118,6 +135,7 @@ export function service(
     role: u.role,
     plate: u.plate,
     vehicle: u.vehicle,
+    category: u.category || (u.role === "conductor" ? "basico" : null),
     approved: !!u.approved,
     online: !!u.online,
     blocked: !!u.blocked,
@@ -125,16 +143,18 @@ export function service(
     ratings: u.rating_count || 0,
   });
   const rules = () =>
-    parse(db.prepare("SELECT payload FROM policy WHERE id=1").get().payload);
-  const tariff = () => ({
-    ...defaultTariff,
-    ...parse(db.prepare("SELECT payload FROM policy WHERE id=2").get().payload),
-  });
+    (memo.rules ??= parse(
+      q("SELECT payload FROM policy WHERE id=1").get().payload,
+    ));
+  const tariff = () =>
+    (memo.tariff ??= {
+      ...defaultTariff,
+      ...parse(q("SELECT payload FROM policy WHERE id=2").get().payload),
+    });
   const zones = () =>
-    db
-      .prepare("SELECT payload FROM zones")
+    (memo.zones ??= q("SELECT payload FROM zones")
       .all()
-      .map((x) => parse(x.payload));
+      .map((x) => parse(x.payload)));
   const transaction = (fn) => {
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -147,7 +167,7 @@ export function service(
     }
   };
   function event(owner, kind, payload) {
-    db.prepare("INSERT INTO events VALUES(?,?,?,?,?,0)").run(
+    q("INSERT INTO events VALUES(?,?,?,?,?,0)").run(
       randomUUID(),
       owner,
       kind,
@@ -176,11 +196,11 @@ export function service(
   function strike(u) {
     const failed = (u.failed || 0) + 1;
     if (failed >= LOGIN_STRIKES)
-      db.prepare("UPDATE users SET failed=0,locked_until=? WHERE id=?").run(
+      q("UPDATE users SET failed=0,locked_until=? WHERE id=?").run(
         now() + LOCK_MS,
         u.id,
       );
-    else db.prepare("UPDATE users SET failed=? WHERE id=?").run(failed, u.id);
+    else q("UPDATE users SET failed=? WHERE id=?").run(failed, u.id);
   }
   function unlocked(u) {
     if (u && u.locked_until > now())
@@ -218,11 +238,17 @@ export function service(
       (!/^[A-Z0-9 -]{4,15}$/.test(plate) || vehicle.length < 3)
     )
       throw fail(400, "Completa placas y vehículo");
+    const category =
+      role !== "conductor"
+        ? null
+        : CATEGORIES.includes(d.category)
+          ? d.category
+          : "basico";
     const salt = randomBytes(16).toString("hex"),
       id = randomUUID();
     try {
-      db.prepare(
-        "INSERT INTO users(id,email,name,role,salt,password,plate,vehicle,approved,phone,created,terms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+      q(
+        "INSERT INTO users(id,email,name,role,salt,password,plate,vehicle,approved,phone,created,terms,category) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
       ).run(
         id,
         email,
@@ -236,6 +262,7 @@ export function service(
         phone || null,
         now(),
         admin ? null : now(),
+        category,
       );
     } catch (e) {
       if (e.message.includes("UNIQUE"))
@@ -247,8 +274,7 @@ export function service(
 
   function login(d) {
     d = d && typeof d === "object" ? d : {};
-    const u = db
-      .prepare("SELECT * FROM users WHERE email=? AND deleted=0")
+    const u = q("SELECT * FROM users WHERE email=? AND deleted=0")
       .get(clean(d.email, 254).toLowerCase());
     unlocked(u);
     if (!verify(u, d.password)) {
@@ -257,10 +283,10 @@ export function service(
     }
     if (u.blocked)
       throw fail(403, "Cuenta suspendida. Comunícate con la central.");
-    db.prepare("UPDATE users SET failed=0 WHERE id=?").run(u.id);
+    q("UPDATE users SET failed=0 WHERE id=?").run(u.id);
     const token = randomBytes(32).toString("base64url"),
       expires = now() + SESSION_MS;
-    db.prepare("INSERT INTO sessions VALUES(?,?,?)").run(
+    q("INSERT INTO sessions VALUES(?,?,?)").run(
       hash(token),
       u.id,
       expires,
@@ -271,18 +297,17 @@ export function service(
   function authenticate(token) {
     if (!token || token.length > 200) throw fail(401, "Inicia sesión");
     const key = hash(token),
-      s = db
-        .prepare("SELECT * FROM sessions WHERE token=? AND expires>?")
+      s = q("SELECT * FROM sessions WHERE token=? AND expires>?")
         .get(key, now());
     if (!s) throw fail(401, "La sesión venció");
     const u = user(s.user);
     if (!u || u.deleted || u.blocked) {
-      db.prepare("DELETE FROM sessions WHERE token=?").run(key);
+      q("DELETE FROM sessions WHERE token=?").run(key);
       throw fail(401, "La sesión venció");
     }
     // Sesión deslizante: se renueva con el uso.
     if (s.expires - now() < SESSION_MS / 2)
-      db.prepare("UPDATE sessions SET expires=? WHERE token=?").run(
+      q("UPDATE sessions SET expires=? WHERE token=?").run(
         now() + SESSION_MS,
         key,
       );
@@ -292,8 +317,7 @@ export function service(
   /** Restablece la contraseña con el código que entrega la central. */
   function reset(d) {
     d = d && typeof d === "object" ? d : {};
-    const u = db
-      .prepare("SELECT * FROM users WHERE email=? AND deleted=0")
+    const u = q("SELECT * FROM users WHERE email=? AND deleted=0")
       .get(clean(d.email, 254).toLowerCase());
     unlocked(u);
     const secret = checkPassword(d.password),
@@ -307,10 +331,10 @@ export function service(
       throw fail(400, "Código inválido o vencido");
     }
     const salt = randomBytes(16).toString("hex");
-    db.prepare(
+    q(
       "UPDATE users SET salt=?,password=?,reset_hash=NULL,reset_expires=NULL,failed=0,locked_until=0 WHERE id=?",
     ).run(salt, password(secret, salt), u.id);
-    db.prepare("DELETE FROM sessions WHERE user=?").run(u.id);
+    q("DELETE FROM sessions WHERE user=?").run(u.id);
     return { ok: true };
   }
 
@@ -332,7 +356,11 @@ export function service(
           rating: rating(u),
           ratings: u.rating_count || 0,
           ...(u.role === "conductor"
-            ? { plate: u.plate, vehicle: u.vehicle }
+            ? {
+                plate: u.plate,
+                vehicle: u.vehicle,
+                category: u.category || "basico",
+              }
             : {}),
           ...(withPhone ? { phone: u.phone } : {}),
         }
@@ -361,6 +389,9 @@ export function service(
       estimate: t.estimate,
       quote: t.quote || null,
       payment: t.payment || "cash",
+      paid: !!row.paid,
+      accessible: !!t.accessible,
+      settled: !!(t.cash || t.settled),
       created: t.created,
       accepted: t.accepted || null,
       arrived: t.arrived || null,
@@ -408,8 +439,7 @@ export function service(
   function sweep() {
     const at = now(),
       limit = tariff().requestTimeoutSeconds * 1000;
-    for (const row of db
-      .prepare("SELECT * FROM trips WHERE status='requested' AND created<?")
+    for (const row of q("SELECT * FROM trips WHERE status='requested' AND created<?")
       .all(at - limit)) {
       const t = parse(row.payload);
       if (at - (t.searchSince || t.created) < limit) continue;
@@ -419,7 +449,7 @@ export function service(
         reason: "No encontramos un conductor disponible",
         fee: 0,
       };
-      db.prepare("UPDATE trips SET status='cancelled',payload=? WHERE id=?").run(
+      q("UPDATE trips SET status='cancelled',payload=? WHERE id=?").run(
         JSON.stringify(t),
         row.id,
       );
@@ -428,11 +458,11 @@ export function service(
   function cleanup() {
     transaction(() => {
       sweep();
-      db.prepare("DELETE FROM sessions WHERE expires<?").run(now());
-      db.prepare(
+      q("DELETE FROM sessions WHERE expires<?").run(now());
+      q(
         "DELETE FROM requests WHERE created IS NULL OR created<?",
       ).run(now() - 86400000);
-      db.prepare(
+      q(
         "DELETE FROM offers WHERE trip IN (SELECT id FROM trips WHERE status IN ('completed','cancelled'))",
       ).run();
     });
@@ -448,31 +478,33 @@ export function service(
   /** Ofrece al conductor los viajes pendientes dentro de su radio. */
   function dispatch(u, loc, rate) {
     const at = now();
-    db.prepare(
+    q(
       "UPDATE offers SET status='expired' WHERE driver=? AND expires<? AND status='pending'",
     ).run(u.id, at);
     const radius = rate.searchRadiusKm * 1000,
-      offer = db.prepare(
+      offer = q(
         "INSERT INTO offers VALUES(?,?,'pending',?) ON CONFLICT(trip,driver) DO UPDATE SET status='pending',expires=excluded.expires WHERE offers.status='expired' AND offers.expires<?",
       );
-    for (const row of db
-      .prepare(
+    for (const row of q(
         "SELECT id,payload FROM trips WHERE status='requested' ORDER BY created LIMIT 50",
       )
       .all())
-      if (distance(loc, parse(row.payload).pickup) <= radius)
+    {
+      const t = parse(row.payload);
+      // Un viaje que pide unidad accesible solo va a unidades «Preferente».
+      if (t.accessible && u.category !== "preferente") continue;
+      if (distance(loc, t.pickup) <= radius)
         // Una oferta vencida se vuelve a ofrecer tras 30 s de pausa.
         offer.run(row.id, u.id, at + rate.offerSeconds * 1000, at - 30000);
-    return db
-      .prepare(
+    }
+    return q(
         "SELECT t.* FROM trips t JOIN offers o ON o.trip=t.id WHERE o.driver=? AND o.status='pending' AND o.expires>? AND t.status='requested' ORDER BY t.created LIMIT 1",
       )
       .get(u.id, at);
   }
 
   function totals(where, ...args) {
-    const r = db
-      .prepare(
+    const r = q(
         `SELECT COUNT(*) trips,COALESCE(SUM(fare),0) fares,COALESCE(SUM(commission),0) commission FROM trips WHERE status='completed' AND ${where}`,
       )
       .get(...args);
@@ -484,7 +516,87 @@ export function service(
     };
   }
 
-  function snapshot(id) {
+  /** Viajes terminados del usuario (se consulta al abrir «Actividad»). */
+  function history(id) {
+    const u = user(id);
+    return q(
+      `SELECT * FROM trips WHERE ${u.role === "conductor" ? "driver" : "passenger"}=? AND status IN ('completed','cancelled') ORDER BY created DESC LIMIT 30`,
+    )
+      .all(id)
+      .map((t) => tripView(t, u));
+  }
+
+  /** Saldo del conductor: + la plataforma le debe, − él debe comisión. */
+  function balance(id) {
+    const t = q(
+        "SELECT COALESCE(SUM(CASE WHEN method='card' AND paid IS NOT NULL THEN fare-commission WHEN method='cash' THEN -commission ELSE 0 END),0) due FROM trips WHERE driver=? AND status='completed'",
+      ).get(id),
+      p = q("SELECT COALESCE(SUM(amount),0) paid FROM payouts WHERE driver=?").get(
+        id,
+      );
+    return round2(t.due - p.paid);
+  }
+
+  /** Saldos pendientes de todos los conductores (solo central). */
+  function balances() {
+    const paid = new Map(
+      q("SELECT driver,SUM(amount) paid FROM payouts GROUP BY driver")
+        .all()
+        .map((r) => [r.driver, r.paid]),
+    );
+    return q(
+      "SELECT t.driver id,u.name,u.plate,u.phone,SUM(CASE WHEN t.method='card' AND t.paid IS NOT NULL THEN t.fare-t.commission WHEN t.method='cash' THEN -t.commission ELSE 0 END) due FROM trips t JOIN users u ON u.id=t.driver WHERE t.status='completed' GROUP BY t.driver",
+    )
+      .all()
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        plate: r.plate,
+        phone: r.phone,
+        balance: round2(r.due - (paid.get(r.id) || 0)),
+      }))
+      .filter((r) => Math.abs(r.balance) >= 0.01)
+      .sort((a, b) => Math.abs(b.balance) - Math.abs(a.balance))
+      .slice(0, 500);
+  }
+
+  /** Búsqueda paginada de cuentas (solo central). */
+  function users({ role = "conductor", query = "", filter = "", offset = 0 }) {
+    const where = ["role=?", "deleted=0"],
+      args = [role === "pasajero" ? "pasajero" : "conductor"],
+      text = clean(query, 60).toLowerCase();
+    if (text) {
+      where.push(
+        "(lower(name) LIKE ? OR lower(email) LIKE ? OR phone LIKE ? OR lower(plate) LIKE ?)",
+      );
+      const like = "%" + text.replace(/[%_]/g, "") + "%";
+      args.push(like, like, like, like);
+    }
+    if (filter === "pending") where.push("approved=0 AND blocked=0");
+    if (filter === "blocked") where.push("blocked=1");
+    if (filter === "online") where.push("online=1");
+    const clause = where.join(" AND "),
+      skip = Math.max(0, Math.floor(Number(offset)) || 0);
+    return {
+      total: q(`SELECT COUNT(*) n FROM users WHERE ${clause}`).get(...args).n,
+      offset: skip,
+      items: q(
+        `SELECT * FROM users WHERE ${clause} ORDER BY approved,created DESC LIMIT 30 OFFSET ?`,
+      )
+        .all(...args, skip)
+        .map((x) => ({
+          ...safe(x),
+          created: x.created,
+          location: freshLocation(x),
+        })),
+    };
+  }
+
+  /**
+   * Estado para un usuario. `lite` es el que se consulta cada pocos segundos:
+   * omite los listados largos, que se piden aparte.
+   */
+  function snapshot(id, { lite = false } = {}) {
     return transaction(() => {
       const u = user(id),
         at = now(),
@@ -494,33 +606,32 @@ export function service(
       let current = null,
         extra = {};
       if (u.role === "pasajero") {
-        current = db
-          .prepare(
+        current = q(
             `SELECT * FROM trips WHERE passenger=? AND status IN (${inList(OPEN)}) ORDER BY created DESC LIMIT 1`,
           )
           .get(id);
         if (!current) {
-          const last = db
-            .prepare(
+          const last = q(
               "SELECT * FROM trips WHERE passenger=? AND status='completed' AND finished>? ORDER BY finished DESC LIMIT 1",
             )
             .get(id, at - RATING_MS);
           if (last && !parse(last.payload).rating) current = last;
         }
+        // Un viaje con tarjeta sin pagar se muestra hasta liquidarlo.
+        if (!current) current = unpaidTrip(id);
       }
       if (u.role === "conductor") {
-        current = db
-          .prepare(
+        current = q(
             `SELECT * FROM trips WHERE driver=? AND status IN (${inList(ASSIGNED)}) ORDER BY created DESC LIMIT 1`,
           )
           .get(id);
         if (!current) {
-          const last = db
-            .prepare(
+          const last = q(
               "SELECT * FROM trips WHERE driver=? AND status='completed' AND finished>? ORDER BY finished DESC LIMIT 1",
             )
             .get(id, at - CLOSE_OUT_MS);
-          if (last && !parse(last.payload).cash) current = last;
+          const lp = last && parse(last.payload);
+          if (last && !lp.cash && !lp.settled) current = last;
         }
         const loc = freshLocation(u);
         if (!current && u.approved && u.online && loc)
@@ -528,13 +639,13 @@ export function service(
         extra.earnings = {
           today: totals("driver=? AND finished>=?", id, today),
           week: totals("driver=? AND finished>=?", id, today - 6 * 86400000),
+          balance: balance(id),
         };
       }
       let trip = current ? tripView(current, u, true) : null;
       if (trip?.status === "requested" && u.role === "conductor") {
         // Oferta: sin datos personales hasta aceptar.
-        trip.offerExpires = db
-          .prepare("SELECT expires FROM offers WHERE trip=? AND driver=?")
+        trip.offerExpires = q("SELECT expires FROM offers WHERE trip=? AND driver=?")
           .get(trip.id, id)?.expires;
         trip.passenger = {
           count: trip.passenger.count,
@@ -544,39 +655,45 @@ export function service(
         const loc = parse(u.location);
         trip.pickupDistance = loc ? Math.round(distance(loc, trip.pickup)) : null;
       }
-      const history = db
-        .prepare(
-          "SELECT * FROM trips WHERE (passenger=? OR driver=?) AND status IN ('completed','cancelled') ORDER BY created DESC LIMIT 30",
-        )
-        .all(id, id)
-        .map((t) => tripView(t, u));
+      // Último viaje cerrado: permite avisar por qué terminó.
+      const lastRow =
+        u.role === "admin"
+          ? null
+          : q(
+              `SELECT * FROM trips WHERE ${u.role === "conductor" ? "driver" : "passenger"}=? AND status IN ('completed','cancelled') ORDER BY created DESC LIMIT 1`,
+            ).get(id);
+      extra.last = lastRow ? tripView(lastRow, u) : null;
+      if (!lite && u.role !== "admin") extra.history = history(id);
       if (u.role === "admin") {
         extra = {
           policy: rules(),
-          drivers: db
-            .prepare(
-              "SELECT * FROM users WHERE role='conductor' AND deleted=0 ORDER BY approved,created DESC LIMIT 500",
-            )
+          // Conductores en línea con GPS reciente, para el mapa.
+          online: q(
+            "SELECT id,name,plate,location FROM users WHERE role='conductor' AND online=1 AND deleted=0 AND blocked=0 LIMIT 5000",
+          )
             .all()
+            .map((d) => ({ ...d, location: freshLocation(d) }))
+            .filter((d) => d.location)
             .map((d) => ({
-              ...safe(d),
-              created: d.created,
-              location: freshLocation(d),
+              id: d.id,
+              name: d.name,
+              plate: d.plate,
+              lat: d.location.lat,
+              lng: d.location.lng,
             })),
-          passengers: db
-            .prepare(
-              "SELECT * FROM users WHERE role='pasajero' AND deleted=0 ORDER BY created DESC LIMIT 200",
-            )
-            .all()
-            .map((p) => ({ ...safe(p), created: p.created })),
-          trips: db
-            .prepare(
+          ...(lite
+            ? {}
+            : {
+                history: [],
+                drivers: users({ role: "conductor" }).items,
+                passengers: users({ role: "pasajero" }).items,
+              }),
+          trips: q(
               `SELECT * FROM trips WHERE status IN (${inList(OPEN)}) ORDER BY created DESC LIMIT 200`,
             )
             .all()
             .map((t) => tripView(t, u)),
-          recent: db
-            .prepare(
+          recent: q(
               "SELECT * FROM trips WHERE status IN ('completed','cancelled') ORDER BY created DESC LIMIT 50",
             )
             .all()
@@ -584,21 +701,27 @@ export function service(
           stats: {
             today: totals("finished>=?", today),
             week: totals("finished>=?", today - 6 * 86400000),
-            cancelledToday: db
-              .prepare(
+            cancelledToday: q(
                 "SELECT COUNT(*) n FROM trips WHERE status='cancelled' AND created>=?",
               )
               .get(today).n,
-            passengers: db
-              .prepare(
+            passengers: q(
                 "SELECT COUNT(*) n FROM users WHERE role='pasajero' AND deleted=0",
               )
               .get().n,
+            drivers: q(
+              "SELECT COUNT(*) n FROM users WHERE role='conductor' AND deleted=0",
+            ).get().n,
+            pending: q(
+              "SELECT COUNT(*) n FROM users WHERE role='conductor' AND deleted=0 AND approved=0 AND blocked=0",
+            ).get().n,
+            unpaid: q(
+              "SELECT COUNT(*) n FROM trips WHERE status='completed' AND method='card' AND paid IS NULL",
+            ).get().n,
           },
         };
       }
-      const events = db
-        .prepare(
+      const events = q(
           u.role === "admin"
             ? "SELECT e.*,u.name ownerName,u.phone ownerPhone,u.role ownerRole FROM events e LEFT JOIN users u ON u.id=e.owner ORDER BY e.created DESC LIMIT 100"
             : "SELECT * FROM events WHERE owner=? ORDER BY created DESC LIMIT 30",
@@ -609,7 +732,6 @@ export function service(
         now: at,
         user: safe(u),
         trip,
-        history,
         zones: zones().filter((z) => u.role === "admin" || z.enabled),
         tariff: rate,
         location: parse(u.location),
@@ -702,8 +824,7 @@ export function service(
       if (key && !volatile) {
         if (!/^[\w-]{8,100}$/.test(key))
           throw fail(400, "Clave de petición inválida");
-        const old = db
-          .prepare("SELECT * FROM requests WHERE owner=? AND key=?")
+        const old = q("SELECT * FROM requests WHERE owner=? AND key=?")
           .get(id, key);
         if (old) {
           if (old.fingerprint !== fingerprint)
@@ -722,7 +843,7 @@ export function service(
         const target = user(d.id);
         if (target?.role !== "conductor")
           throw fail(404, "Conductor no encontrado");
-        db.prepare("UPDATE users SET approved=?,online=0 WHERE id=?").run(
+        q("UPDATE users SET approved=?,online=0 WHERE id=?").run(
           d.approved ? 1 : 0,
           d.id,
         );
@@ -731,19 +852,19 @@ export function service(
         const target = user(d.id);
         if (!target || target.role === "admin")
           throw fail(404, "Cuenta no encontrada");
-        db.prepare("UPDATE users SET blocked=?,online=0 WHERE id=?").run(
+        q("UPDATE users SET blocked=?,online=0 WHERE id=?").run(
           d.blocked ? 1 : 0,
           d.id,
         );
         if (d.blocked)
-          db.prepare("DELETE FROM sessions WHERE user=?").run(d.id);
+          q("DELETE FROM sessions WHERE user=?").run(d.id);
       } else if (action === "reset-code") {
         admin();
         const target = user(d.id);
         if (!target || target.deleted || target.role === "admin")
           throw fail(404, "Cuenta no encontrada");
         const code = String(randomInt(0, 100000000)).padStart(8, "0");
-        db.prepare(
+        q(
           "UPDATE users SET reset_hash=?,reset_expires=?,failed=0,locked_until=0 WHERE id=?",
         ).run(hash(code), at + 30 * 60000, d.id);
         result = { ok: true, code, email: target.email, minutes: 30 };
@@ -751,7 +872,7 @@ export function service(
         if (u.role !== "conductor" || !u.approved)
           throw fail(403, "Tu cuenta aún no está aprobada por la central");
         const value = typeof d.online === "boolean" ? d.online : !u.online;
-        db.prepare("UPDATE users SET online=? WHERE id=?").run(
+        q("UPDATE users SET online=? WHERE id=?").run(
           value ? 1 : 0,
           id,
         );
@@ -779,15 +900,17 @@ export function service(
         )
           z.vertices = d.vertices.map(point);
         else throw fail(400, "Polígono requiere 3–80 vértices");
-        db.prepare("INSERT OR REPLACE INTO zones VALUES(?,?)").run(
+        q("INSERT OR REPLACE INTO zones VALUES(?,?)").run(
           z.id,
           JSON.stringify(z),
         );
         monitors.clear();
+        memo = {};
       } else if (action === "zone-delete") {
         admin();
-        db.prepare("DELETE FROM zones WHERE id=?").run(d.id);
+        q("DELETE FROM zones WHERE id=?").run(d.id);
         monitors.clear();
+        memo = {};
       } else if (action === "policy") {
         admin();
         const p = {
@@ -808,25 +931,27 @@ export function service(
           p.margin > 100
         )
           throw fail(400, "Reglas fuera de rango");
-        db.prepare("UPDATE policy SET payload=? WHERE id=1").run(
+        q("UPDATE policy SET payload=? WHERE id=1").run(
           JSON.stringify(p),
         );
         monitors.clear();
+        memo = {};
       } else if (action === "tariff") {
         admin();
-        db.prepare("UPDATE policy SET payload=? WHERE id=2").run(
+        q("UPDATE policy SET payload=? WHERE id=2").run(
           JSON.stringify(validateTariff(d)),
         );
+        memo = {};
       } else if (action === "resolve") {
         admin();
-        db.prepare("UPDATE events SET resolved=1 WHERE id=?").run(d.id);
+        q("UPDATE events SET resolved=1 WHERE id=?").run(d.id);
       } else if (action === "profile") {
         const name = clean(d.name, 60),
           phone = phoneOf(d.phone);
         if (name.length < 2) throw fail(400, "Escribe tu nombre");
         if (u.role !== "admin" && (phone.length < 10 || phone.length > 15))
           throw fail(400, "Escribe tu teléfono a 10 dígitos");
-        db.prepare("UPDATE users SET name=?,phone=? WHERE id=?").run(
+        q("UPDATE users SET name=?,phone=? WHERE id=?").run(
           name,
           phone || null,
           id,
@@ -838,12 +963,12 @@ export function service(
           result = { ok: false, error: "La contraseña actual no coincide" };
         } else {
           const salt = randomBytes(16).toString("hex");
-          db.prepare("UPDATE users SET salt=?,password=? WHERE id=?").run(
+          q("UPDATE users SET salt=?,password=? WHERE id=?").run(
             salt,
             password(checkPassword(d.next), salt),
             id,
           );
-          db.prepare("DELETE FROM sessions WHERE user=? AND token<>?").run(
+          q("DELETE FROM sessions WHERE user=? AND token<>?").run(
             id,
             ctx.token ? hash(ctx.token) : "",
           );
@@ -857,23 +982,22 @@ export function service(
           result = { ok: false, error: "La contraseña no coincide" };
         } else {
           if (
-            db
-              .prepare(
+            q(
                 `SELECT id FROM trips WHERE (passenger=? OR driver=?) AND status IN (${inList(OPEN)})`,
               )
               .get(id, id)
           )
             throw fail(409, "Termina o cancela tu viaje antes de eliminar la cuenta");
           // Se conservan los viajes para contabilidad, sin datos personales.
-          db.prepare(
+          q(
             "UPDATE users SET email=?,name='Cuenta eliminada',phone=NULL,plate=NULL,vehicle=NULL,location=NULL,password=?,online=0,approved=0,deleted=1 WHERE id=?",
           ).run(
             `eliminada-${id}@invalid`,
             randomBytes(64).toString("hex"),
             id,
           );
-          db.prepare("DELETE FROM sessions WHERE user=?").run(id);
-          db.prepare("DELETE FROM requests WHERE owner=?").run(id);
+          q("DELETE FROM sessions WHERE user=?").run(id);
+          q("DELETE FROM requests WHERE owner=?").run(id);
           result = { ok: true, deleted: true };
         }
       } else if (action === "location") {
@@ -890,13 +1014,12 @@ export function service(
         )
           throw fail(400, "Precisión inválida");
         const old = parse(u.location);
-        db.prepare("UPDATE users SET location=? WHERE id=?").run(
+        q("UPDATE users SET location=? WHERE id=?").run(
           JSON.stringify(p),
           id,
         );
         if (u.role === "conductor") {
-          const active = db
-            .prepare("SELECT * FROM trips WHERE driver=? AND status='active'")
+          const active = q("SELECT * FROM trips WHERE driver=? AND status='active'")
             .get(id);
           if (active) {
             const t = parse(active.payload);
@@ -917,7 +1040,7 @@ export function service(
               ...(t.track || []),
               { lat: p.lat, lng: p.lng, timestamp: p.timestamp },
             ].slice(-500);
-            db.prepare("UPDATE trips SET payload=? WHERE id=?").run(
+            q("UPDATE trips SET payload=? WHERE id=?").run(
               JSON.stringify(t),
               active.id,
             );
@@ -935,13 +1058,17 @@ export function service(
       } else if (action === "request") {
         if (u.role !== "pasajero") throw fail(403, "Solo pasajero");
         if (
-          db
-            .prepare(
+          q(
               `SELECT id FROM trips WHERE passenger=? AND status IN (${inList(OPEN)})`,
             )
             .get(id)
         )
           throw fail(409, "Ya tienes un viaje en curso");
+        if (unpaidTrip(id))
+          throw fail(409, "Tienes un pago pendiente de tu viaje anterior");
+        const method = d.payment === "card" ? "card" : "cash";
+        if (method === "card" && !ctx.card)
+          throw fail(400, "El pago con tarjeta no está disponible por ahora");
         const pickup = point(d.pickup),
           destination = point(d.destination);
         if (distance(pickup, destination) < 50)
@@ -964,18 +1091,35 @@ export function service(
           },
           estimate: fare.amount,
           quote: fare,
-          payment: "cash",
+          payment: method,
+          accessible: d.accessible === true,
           meters: 0,
           messages: [],
           track: [],
           created: at,
           searchSince: at,
         };
-        db.prepare(
-          "INSERT INTO trips(id,passenger,driver,status,payload,created,fare) VALUES(?,?,NULL,'requested',?,?,?)",
-        ).run(tid, id, JSON.stringify(t), at, fare.amount);
+        q(
+          "INSERT INTO trips(id,passenger,driver,status,payload,created,fare,method) VALUES(?,?,NULL,'requested',?,?,?,?)",
+        ).run(tid, id, JSON.stringify(t), at, fare.amount, method);
         result.tripId = tid;
         result.quote = fare;
+      } else if (action === "settle") {
+        admin();
+        const target = user(d.id),
+          amount = round2(Number(d.amount));
+        if (target?.role !== "conductor")
+          throw fail(404, "Conductor no encontrado");
+        if (!Number.isFinite(amount) || !amount || Math.abs(amount) > 1000000)
+          throw fail(400, "Importe inválido");
+        q("INSERT INTO payouts VALUES(?,?,?,?,?)").run(
+          randomUUID(),
+          d.id,
+          amount,
+          clean(d.note, 160),
+          at,
+        );
+        result.balance = balance(d.id);
       } else if (action === "sos" && !d.tripId) {
         event(id, "SOS", {
           tripId: null,
@@ -983,19 +1127,19 @@ export function service(
           location: parse(u.location),
         });
       } else {
-        const row = db.prepare("SELECT * FROM trips WHERE id=?").get(d.tripId);
+        const row = q("SELECT * FROM trips WHERE id=?").get(d.tripId);
         if (!row) throw fail(404, "Viaje no encontrado");
         const t = parse(row.payload),
           isPassenger = row.passenger === id,
           isDriver = row.driver === id,
           rate = tariff();
         let commission = row.commission || 0,
-          finished = row.finished;
+          finished = row.finished,
+          method = row.method || "cash";
         if (action === "accept" || action === "reject") {
           if (u.role !== "conductor" || !u.approved || !u.online)
             throw fail(403, "Conductor no disponible");
-          const offer = db
-            .prepare("SELECT * FROM offers WHERE trip=? AND driver=?")
+          const offer = q("SELECT * FROM offers WHERE trip=? AND driver=?")
             .get(row.id, id);
           if (
             row.status !== "requested" ||
@@ -1005,22 +1149,21 @@ export function service(
           )
             throw fail(409, "La oferta venció o ya fue asignada");
           if (action === "reject")
-            db.prepare(
+            q(
               "UPDATE offers SET status='rejected' WHERE trip=? AND driver=?",
             ).run(row.id, id);
           else {
             if (
-              db
-                .prepare(
+              q(
                   `SELECT id FROM trips WHERE driver=? AND status IN (${inList(ASSIGNED)})`,
                 )
                 .get(id)
             )
               throw fail(409, "Ya tienes un viaje");
-            db.prepare("UPDATE trips SET driver=? WHERE id=?").run(id, row.id);
+            q("UPDATE trips SET driver=? WHERE id=?").run(id, row.id);
             t.status = "accepted";
             t.accepted = at;
-            db.prepare(
+            q(
               "UPDATE offers SET status='unavailable' WHERE trip=?",
             ).run(row.id);
           }
@@ -1065,7 +1208,13 @@ export function service(
             t.status = "completed";
             t.finished = finished = at;
             t.seconds = Math.floor((t.finished - t.started) / 1000);
-            commission = round2((t.estimate * rate.commissionPct) / 100);
+            // Con tarjeta, el costo de la pasarela se descuenta al conductor.
+            commission = round2(
+              (t.estimate *
+                (rate.commissionPct +
+                  (method === "card" ? rate.cardFeePct : 0))) /
+                100,
+            );
           } else if (action === "cancel") {
             if (
               !isPassenger ||
@@ -1096,8 +1245,8 @@ export function service(
             t.searchSince = at;
             delete t.accepted;
             delete t.arrived;
-            db.prepare("UPDATE trips SET driver=NULL WHERE id=?").run(row.id);
-            db.prepare("DELETE FROM offers WHERE trip=? AND driver<>?").run(
+            q("UPDATE trips SET driver=NULL WHERE id=?").run(row.id);
+            q("DELETE FROM offers WHERE trip=? AND driver<>?").run(
               row.id,
               id,
             );
@@ -1125,7 +1274,7 @@ export function service(
               if (!Number.isInteger(d.stars) || d.stars < 1 || d.stars > 5)
                 throw fail(400, "Elige de 1 a 5 estrellas");
               t.rating = { stars: d.stars, comment: clean(d.comment) };
-              db.prepare(
+              q(
                 "UPDATE users SET rating_sum=rating_sum+?,rating_count=rating_count+1 WHERE id=?",
               ).run(d.stars, row.driver);
             }
@@ -1140,12 +1289,17 @@ export function service(
             )
               throw fail(400, "Calificación no disponible");
             t.passengerRating = { stars: d.stars };
-            db.prepare(
+            q(
               "UPDATE users SET rating_sum=rating_sum+?,rating_count=rating_count+1 WHERE id=?",
             ).run(d.stars, row.passenger);
           } else if (action === "cash") {
-            if (!isDriver || row.status !== "completed" || t.cash)
+            if (!isDriver || row.status !== "completed" || t.cash || row.paid)
               throw fail(400, "Cobro no disponible");
+            if (method === "card") {
+              // El pasajero terminó pagando en efectivo.
+              method = t.payment = "cash";
+              commission = round2((t.estimate * rate.commissionPct) / 100);
+            }
             if (!Number.isFinite(d.amount) || d.amount < t.estimate)
               throw fail(400, "El efectivo recibido no cubre la tarifa");
             if (d.amount > 100000) throw fail(400, "Importe inválido");
@@ -1153,19 +1307,85 @@ export function service(
               received: d.amount,
               change: round2(d.amount - t.estimate),
             };
+          } else if (action === "close") {
+            if (!isDriver || row.status !== "completed" || !row.paid)
+              throw fail(400, "El pago con tarjeta aún no se confirma");
+            t.settled = true;
           } else throw fail(400, "Acción desconocida");
         }
         // Rechazar una oferta no modifica el viaje.
         if (action !== "reject")
-          db.prepare(
-            "UPDATE trips SET status=?,payload=?,commission=?,finished=? WHERE id=?",
-          ).run(t.status, JSON.stringify(t), commission, finished, row.id);
+          q(
+            "UPDATE trips SET status=?,payload=?,commission=?,finished=?,method=? WHERE id=?",
+          ).run(
+            t.status,
+            JSON.stringify(t),
+            commission,
+            finished,
+            method,
+            row.id,
+          );
       }
       if (key && !volatile && result.ok)
-        db.prepare(
+        q(
           "INSERT INTO requests(owner,key,fingerprint,result,created) VALUES(?,?,?,?,?)",
         ).run(id, key, fingerprint, JSON.stringify(result), at);
       return result;
+    });
+  }
+
+  /** Viaje con tarjeta que el pasajero aún debe (últimos 30 días). */
+  function unpaidTrip(passengerId) {
+    return q(
+      "SELECT * FROM trips WHERE passenger=? AND status='completed' AND method='card' AND paid IS NULL AND finished>? ORDER BY finished DESC LIMIT 1",
+    ).get(passengerId, now() - 30 * 86400000);
+  }
+
+  /** Datos para crear el cobro con tarjeta de un viaje del pasajero. */
+  function payable(passengerId, tripId) {
+    const row = q("SELECT * FROM trips WHERE id=?").get(tripId);
+    if (!row || row.passenger !== passengerId)
+      throw fail(404, "Viaje no encontrado");
+    if (row.status !== "completed" || row.method !== "card")
+      throw fail(409, "Este viaje no se paga con tarjeta");
+    if (row.paid) throw fail(409, "Este viaje ya está pagado");
+    const t = parse(row.payload);
+    return {
+      tripId: row.id,
+      amount: row.fare,
+      title: `Viaje Cerca: ${t.origin} a ${t.destinationName}`.slice(0, 120),
+      checkout: t.checkout || null,
+    };
+  }
+
+  function saveCheckout(tripId, checkout) {
+    transaction(() => {
+      const row = q("SELECT payload FROM trips WHERE id=?").get(tripId),
+        t = parse(row.payload);
+      t.checkout = checkout;
+      q("UPDATE trips SET payload=? WHERE id=?").run(JSON.stringify(t), tripId);
+    });
+  }
+
+  /**
+   * Registra un pago aprobado por la pasarela. Es idempotente: la pasarela
+   * puede avisar varias veces del mismo pago.
+   */
+  function confirmPayment(tripId, { id, amount, provider }) {
+    return transaction(() => {
+      const row = q("SELECT * FROM trips WHERE id=?").get(String(tripId));
+      if (!row || row.status !== "completed" || row.method !== "card")
+        return false;
+      if (row.paid) return true;
+      if (!Number.isFinite(amount) || amount + 0.005 < row.fare) return false;
+      const t = parse(row.payload);
+      t.paidInfo = { provider, id: String(id), amount, at: now() };
+      q("UPDATE trips SET paid=?,payload=? WHERE id=?").run(
+        now(),
+        JSON.stringify(t),
+        row.id,
+      );
+      return true;
     });
   }
 
@@ -1189,12 +1409,13 @@ export function service(
       "km_estimados",
       "tarifa",
       "comision",
+      "forma_pago",
+      "pagado",
       "cargo_cancelacion",
       "cancelado_por",
       "calificacion",
     ];
-    const lines = db
-      .prepare(
+    const lines = q(
         "SELECT t.*,p.name pname,d.name dname,d.plate dplate FROM trips t LEFT JOIN users p ON p.id=t.passenger LEFT JOIN users d ON d.id=t.driver WHERE t.created>=? AND t.created<=? ORDER BY t.created LIMIT 50000",
       )
       .all(from, to)
@@ -1217,6 +1438,14 @@ export function service(
           t.quote?.km ?? "",
           row.status === "completed" ? row.fare : "",
           row.status === "completed" ? row.commission : "",
+          row.method || "cash",
+          row.status !== "completed"
+            ? ""
+            : row.method === "card"
+              ? row.paid
+                ? "si"
+                : "pendiente"
+              : "si",
           c?.fee ?? "",
           c?.by ?? "",
           t.rating?.stars ?? "",
@@ -1237,11 +1466,17 @@ export function service(
     command,
     cleanup,
     exportTrips,
+    history,
+    users,
+    balances,
+    payable,
+    saveCheckout,
+    confirmPayment,
     healthy() {
-      return db.prepare("SELECT 1 ok").get().ok === 1;
+      return q("SELECT 1 ok").get().ok === 1;
     },
     logout(token) {
-      db.prepare("DELETE FROM sessions WHERE token=?").run(hash(token));
+      q("DELETE FROM sessions WHERE token=?").run(hash(token));
     },
     close() {
       db.close();

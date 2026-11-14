@@ -10,6 +10,13 @@ import {
   clockTime,
 } from "./ui.js";
 
+export const CATEGORY = {
+  basico: "Básico",
+  plus: "Plus",
+  premium: "Premium",
+  preferente: "Preferente · accesible",
+};
+const payText = (t) => (t.payment === "card" ? "tarjeta" : "efectivo");
 const OPEN = ["requested", "accepted", "arrived", "active"];
 const ASSIGNED = ["accepted", "arrived", "active"];
 const LABELS = {
@@ -95,7 +102,8 @@ export function authView(c) {
       ${
         role === "conductor"
           ? field("plate", "Placas", 'maxlength="15" required placeholder="A-123-BCD" autocapitalize="characters"', v.plate) +
-            field("vehicle", "Vehículo", 'maxlength="100" required placeholder="Marca, modelo, color y año"', v.vehicle)
+            field("vehicle", "Vehículo", 'maxlength="100" required placeholder="Marca, modelo, color y año"', v.vehicle) +
+            `<label>Tipo de servicio<select name="category">${Object.entries(CATEGORY).map(([id, text]) => `<option value="${id}" ${v.category === id ? "selected" : ""}>${text}</option>`).join("")}</select></label>`
           : ""
       }
       ${field("email", "Correo electrónico", 'type="email" required autocomplete="username"', v.email)}
@@ -127,7 +135,7 @@ export function authView(c) {
     </form>
     ${admin ? "" : '<button class="secondary full" data-auth="register">Crear cuenta nueva</button>'}
     <button class="link full" data-auth="reset">Olvidé mi contraseña</button>`;
-  return `<div class="auth"><div class="hero"><span class="eyebrow">${esc(c.config.city)} · taxis de aquí</span><h1>Tu taxi,<br><em>de cerca.</em></h1><p>Precio fijo antes de pedir, conductores aprobados por la central y viaje protegido con PIN.</p></div><section class="card">${form}</section></div>`;
+  return `<div class="auth"><div class="hero">${c.config.emblem ? '<img class="emblem" src="/escudo-hidalgo.png" alt="Escudo del Estado de Hidalgo" width="62" height="72">' : ""}<span class="eyebrow">${esc(c.config.city)} · taxis de aquí</span><h1>Tu taxi,<br><em>de cerca.</em></h1><p>Precio fijo antes de pedir, conductores aprobados por la central y viaje protegido con PIN.</p></div><section class="card">${form}</section></div>`;
 }
 
 /* ───────── Pasajero ───────── */
@@ -138,7 +146,7 @@ export function quoteBox(c) {
     return '<p class="muted">Elige recogida y destino para ver el precio.</p>';
   if (d.quoteError) return `<p class="notice">${esc(d.quoteError)}</p>`;
   if (!d.quote) return '<p class="muted">Calculando tarifa…</p>';
-  return `<div class="quote"><div><small>Tarifa del viaje · pago en efectivo</small><div class="price">${money(d.quote.amount)}</div></div><div class="quote-meta">${d.quote.km} km · ${d.quote.minutes} min aprox.${d.quote.night ? "<br>Incluye tarifa nocturna" : ""}</div></div><p class="muted">Precio fijo: es lo que pagas al llegar.</p>`;
+  return `<div class="quote"><div><small>Tarifa del viaje · pago ${d.payment === "card" ? "con tarjeta" : "en efectivo"}</small><div class="price">${money(d.quote.amount)}</div></div><div class="quote-meta">${d.quote.km} km · ${d.quote.minutes} min aprox.${d.quote.night ? "<br>Incluye tarifa nocturna" : ""}</div></div><p class="muted">Precio fijo: es lo que pagas al llegar${d.payment === "card" ? ", desde la app" : ""}.</p>`;
 }
 
 function placeField(c, kind, text) {
@@ -181,6 +189,12 @@ function requestCard(c) {
         <label class="narrow">Pasajeros<select name="count" data-draft="count">${[1, 2, 3, 4].map((n) => `<option ${Number(d.count) === n ? "selected" : ""}>${n}</option>`).join("")}</select></label>
         <label>Referencia para el conductor<input name="reference" data-draft="reference" value="${esc(d.reference)}" maxlength="240" placeholder="Ej. portón negro, frente a la farmacia"></label>
       </div>
+      ${
+        c.config.card
+          ? `<div class="segmented" role="group" aria-label="Forma de pago"><button type="button" data-payment="cash" class="${d.payment === "card" ? "" : "active"}">${icon("cash")} Efectivo</button><button type="button" data-payment="card" class="${d.payment === "card" ? "active" : ""}">${icon("card")} Tarjeta</button></div>`
+          : ""
+      }
+      <label class="check"><input type="checkbox" name="accessible" data-draft="accessible" ${d.accessible ? "checked" : ""}><span>Necesito una unidad accesible (servicio Preferente)</span></label>
       <div id="quote">${quoteBox(c)}</div>
       <button class="primary full" id="request-button" ${ready ? "" : "disabled"}>Pedir taxi</button>
     </form>
@@ -225,7 +239,7 @@ function passengerTrip(c, t) {
     }
     ${
       d
-        ? personCard(d, `${esc(d.vehicle)}`) +
+        ? personCard(d, `${esc(d.vehicle)} · ${CATEGORY[d.category] || "Básico"}`) +
           `<div class="plate" aria-label="Placas">${esc(d.plate)}</div>`
         : ""
     }
@@ -236,7 +250,7 @@ function passengerTrip(c, t) {
     }
     ${t.status === "active" ? `<p class="muted">En camino desde hace <strong data-since="${t.started}"></strong>. Comparte tu viaje con alguien de confianza.</p>` : ""}
     ${tripline(t)}
-    <div class="fare-row"><span>Tarifa fija · efectivo</span><strong>${money(t.estimate)}</strong></div>
+    <div class="fare-row"><span>Tarifa fija · ${payText(t)}</span><strong>${money(t.estimate)}</strong></div>
     ${
       assigned
         ? `<div class="actions">${d.phone ? `<a class="button" href="tel:${esc(d.phone)}">${icon("phone")} Llamar</a>` : ""}<button data-ui="share">${icon("share")} Compartir</button><button class="danger" data-ui="sos">${icon("shield")} SOS</button></div>${chat(c, t)}`
@@ -255,20 +269,32 @@ function starPicker(value) {
 }
 
 function passengerReceipt(c, t) {
+  const owes = t.payment === "card" && !t.paid;
   return `<section class="card sheet receipt">
     <span class="eyebrow">Viaje finalizado</span>
     <h2>Llegaste a tu destino</h2>
     <div class="price">${money(t.estimate)}</div>
-    <p class="muted">Pago en efectivo al conductor${t.cash ? ` · cambio ${money(t.cash.change)}` : ""}</p>
+    ${
+      owes
+        ? `<p class="muted">Paga tu viaje con tarjeta en la página segura de Mercado Pago. Cerca no ve ni guarda los datos de tu tarjeta.</p>
+           <button class="primary full big" data-ui="pay">${icon("card")} Pagar ${money(t.estimate)} con tarjeta</button>
+           <button class="link full" data-ui="pay-check">Ya pagué · actualizar</button>
+           <p class="muted">¿Prefieres efectivo? Págale al conductor y él lo registrará.</p>`
+        : `<p class="muted">${t.payment === "card" ? `${icon("check")} Pagado con tarjeta` : `Pago en efectivo al conductor${t.cash ? ` · cambio ${money(t.cash.change)}` : ""}`}</p>`
+    }
     ${tripline(t)}
     ${t.driver ? personCard(t.driver, `${esc(t.driver.vehicle)} · ${esc(t.driver.plate)}`) : ""}
-    <form id="rating">
+    ${
+      t.rating
+        ? ""
+        : `<form id="rating">
       <h3>¿Cómo estuvo tu viaje?</h3>
       ${starPicker(c.ui.stars)}
       <label>Comentario (opcional)<textarea name="comment" maxlength="240" placeholder="Unidad, trato, manejo…"></textarea></label>
-      <button class="primary full">Enviar calificación</button>
+      <button class="${owes ? "secondary" : "primary"} full">Enviar calificación</button>
     </form>
-    <button class="link full" data-action="skip-rating">Ahora no</button>
+    ${owes ? "" : '<button class="link full" data-action="skip-rating">Ahora no</button>'}`
+    }
   </section>`;
 }
 
@@ -282,8 +308,13 @@ function passengerHome(c) {
 /* ───────── Conductor ───────── */
 
 function earningsCard(c) {
-  const e = c.state.earnings;
-  return `<div class="stats two"><div><small>Hoy</small><strong>${money(e.today.net)}</strong><span>${e.today.trips} viaje${e.today.trips === 1 ? "" : "s"}</span></div><div><small>Últimos 7 días</small><strong>${money(e.week.net)}</strong><span>${e.week.trips} viaje${e.week.trips === 1 ? "" : "s"}</span></div></div>`;
+  const e = c.state.earnings,
+    b = e.balance || 0;
+  return `<div class="stats two"><div><small>Hoy</small><strong>${money(e.today.net)}</strong><span>${e.today.trips} viaje${e.today.trips === 1 ? "" : "s"}</span></div><div><small>Últimos 7 días</small><strong>${money(e.week.net)}</strong><span>${e.week.trips} viaje${e.week.trips === 1 ? "" : "s"}</span></div></div>${
+    Math.abs(b) >= 0.01
+      ? `<div class="balance ${b > 0 ? "plus" : "minus"}"><span>${b > 0 ? "Saldo a tu favor por viajes con tarjeta" : "Comisión pendiente de pagar a la plataforma"}</span><strong>${money(Math.abs(b))}</strong></div>`
+      : ""
+  }`;
 }
 
 function shiftCard(c) {
@@ -306,9 +337,9 @@ function shiftCard(c) {
 function offerCard(c, t) {
   return `<section class="card sheet offer">
     <div class="status"><h2>Nuevo viaje</h2><span class="countdown" data-until="${t.offerExpires}" data-format="s"></span></div>
-    <div class="quote"><div><small>Tarifa · efectivo</small><div class="price">${money(t.estimate)}</div></div><div class="quote-meta">${t.pickupDistance != null ? `Recogida a ${km(t.pickupDistance)}<br>` : ""}${t.quote ? `Viaje de ${t.quote.km} km` : ""}</div></div>
+    <div class="quote"><div><small>Tarifa · ${payText(t)}</small><div class="price">${money(t.estimate)}</div></div><div class="quote-meta">${t.pickupDistance != null ? `Recogida a ${km(t.pickupDistance)}<br>` : ""}${t.quote ? `Viaje de ${t.quote.km} km` : ""}</div></div>
     ${tripline(t)}
-    <p class="muted">${t.passenger.count} pasajero${t.passenger.count === 1 ? "" : "s"}${t.passenger.rating ? ` · ${ratingText(t.passenger)}` : ""}</p>
+    <p class="muted">${t.passenger.count} pasajero${t.passenger.count === 1 ? "" : "s"}${t.passenger.rating ? ` · ${ratingText(t.passenger)}` : ""}${t.accessible ? ' · <span class="badge">Requiere unidad accesible</span>' : ""}</p>
     <div class="actions two"><button data-action="reject">Rechazar</button><button class="primary big" data-action="accept">Aceptar viaje</button></div>
   </section>`;
 }
@@ -320,7 +351,7 @@ function driverTrip(c, t) {
     <div class="status"><h2>${label(c, t.status)}</h2>${stepper(t.status)}</div>
     ${personCard(p, `${p.count} pasajero${p.count === 1 ? "" : "s"}${p.reference ? ` · ${esc(p.reference)}` : ""}`)}
     ${tripline(t)}
-    <div class="fare-row"><span>Cobrar al llegar · efectivo</span><strong>${money(t.estimate)}</strong></div>
+    <div class="fare-row"><span>${t.payment === "card" ? "Paga con tarjeta en la app al llegar" : "Cobrar al llegar · efectivo"}</span><strong>${money(t.estimate)}</strong></div>
     <div class="actions"><a class="button" target="_blank" rel="noopener" href="${mapsLink(target)}">${icon("nav")} Navegar</a>${p.phone ? `<a class="button" href="tel:${esc(p.phone)}">${icon("phone")} Llamar</a>` : ""}<button class="danger" data-ui="sos">${icon("shield")} SOS</button></div>
     ${t.status === "accepted" ? '<button class="primary full big" data-action="arrive">Ya llegué al punto</button>' : ""}
     ${
@@ -336,19 +367,27 @@ function driverTrip(c, t) {
 }
 
 function driverCollect(c, t) {
+  const card = t.payment === "card",
+    rate = `<h3>Califica a ${first(t.passenger.name)}</h3>${starPicker(c.ui.stars)}`,
+    cash = (title) => `<form id="cash">
+      <label>${title}<input name="amount" type="number" inputmode="decimal" min="${t.estimate}" step="0.5" placeholder="${t.estimate}"></label>
+      <p class="muted" id="change"></p>
+      <button class="${card ? "secondary" : "primary"} full big">${card ? "Me pagó en efectivo · cerrar viaje" : "Cobrado · cerrar viaje"}</button>
+    </form>`;
   return `<section class="card sheet receipt">
     <span class="eyebrow">Viaje finalizado</span>
-    <h2>Cobra al pasajero</h2>
+    <h2>${!card ? "Cobra al pasajero" : t.paid ? "Pago con tarjeta recibido" : "Esperando el pago con tarjeta"}</h2>
     <div class="price">${money(t.estimate)}</div>
-    <p class="muted">Pago en efectivo${t.commission ? ` · comisión de la plataforma ${money(t.commission)}` : ""}</p>
+    ${
+      !card
+        ? `<p class="muted">Pago en efectivo${t.commission ? ` · comisión de la plataforma ${money(t.commission)}` : ""}</p>`
+        : t.paid
+          ? `<p class="paid">${icon("check")} Pagado. Recibirás ${money(t.estimate - (t.commission || 0))} en tu liquidación.</p>`
+          : '<div class="searching"><div class="pulse"></div><p>El pasajero está pagando desde su app. No lo dejes ir hasta ver aquí «Pagado».</p></div>'
+    }
     ${tripline(t)}
-    <h3>Califica a ${first(t.passenger.name)}</h3>
-    ${starPicker(c.ui.stars)}
-    <form id="cash">
-      <label>Efectivo recibido (para calcular el cambio)<input name="amount" type="number" inputmode="decimal" min="${t.estimate}" step="0.5" placeholder="${t.estimate}"></label>
-      <p class="muted" id="change"></p>
-      <button class="primary full big">Cobrado · cerrar viaje</button>
-    </form>
+    ${rate}
+    ${card && t.paid ? '<button class="primary full big" data-ui="close-trip">Listo · cerrar viaje</button>' : cash(card ? "Si prefiere pagar en efectivo, registra lo recibido" : "Efectivo recibido (para calcular el cambio)")}
   </section>`;
 }
 
@@ -377,14 +416,19 @@ function historyItem(c, t) {
       : role === "pasajero"
         ? esc(t.driver ? `${t.driver.name} · ${t.driver.plate}` : "")
         : role === "conductor"
-          ? `Neto ${money(t.estimate - (t.commission || 0))}`
+          ? `Neto ${money(t.estimate - (t.commission || 0))} · ${payText(t)}`
           : esc(`${t.passenger.name} · ${t.driver?.name || "sin conductor"}`)
   }</span><strong>${cancelled ? "" : money(t.estimate)}</strong></div>${t.rating?.stars ? `<div class="rated">${stars(t.rating.stars)}${t.rating.comment ? ` <span>${esc(t.rating.comment)}</span>` : ""}</div>` : ""}</div>`;
 }
 
 function activity(c) {
   const driver = c.state.user.role === "conductor";
-  return `<h1 class="page-title">${driver ? "Tus ganancias" : "Tus viajes"}</h1>${driver ? `<section class="card">${earningsCard(c)}<p class="muted">Importes netos después de la comisión de la plataforma. El cobro es en efectivo, directo al conductor.</p></section>` : ""}<section class="card">${c.state.history.map((t) => historyItem(c, t)).join("") || `<div class="empty">${icon("clock")}<p>Aquí aparecerán tus viajes.</p></div>`}</section>`;
+  return `<h1 class="page-title">${driver ? "Tus ganancias" : "Tus viajes"}</h1>${driver ? `<section class="card">${earningsCard(c)}<p class="muted">Importes netos después de comisiones. El efectivo lo cobras tú; los viajes con tarjeta se te pagan en la liquidación.</p></section>` : ""}<section class="card">${
+    !c.history
+      ? '<p class="muted">Cargando…</p>'
+      : c.history.map((t) => historyItem(c, t)).join("") ||
+        `<div class="empty">${icon("clock")}<p>Aquí aparecerán tus viajes.</p></div>`
+  }</section>`;
 }
 
 /* ───────── Seguridad ───────── */
@@ -456,12 +500,13 @@ function adminTrip(c, t, open) {
 
 function adminHome(c) {
   const s = c.state,
-    online = s.drivers.filter((d) => d.online && d.location).length,
-    pending = s.drivers.filter((d) => !d.approved && !d.blocked).length,
+    online = s.online.length,
+    pending = s.stats.pending,
     alerts = s.events.filter((e) => !e.resolved).length;
   return `<h1 class="page-title">Operación</h1>
-  <div class="stats"><div><small>Viajes hoy</small><strong>${s.stats.today.trips}</strong><span>${s.stats.cancelledToday} cancelados</span></div><div><small>Ingresos hoy</small><strong>${money(s.stats.today.fares)}</strong><span>Comisión ${money(s.stats.today.commission)}</span></div><div><small>Últimos 7 días</small><strong>${money(s.stats.week.fares)}</strong><span>${s.stats.week.trips} viajes</span></div><div><small>Conductores en línea</small><strong>${online}</strong><span>${s.trips.length} viaje${s.trips.length === 1 ? "" : "s"} en curso</span></div></div>
+  <div class="stats"><div><small>Viajes hoy</small><strong>${s.stats.today.trips}</strong><span>${s.stats.cancelledToday} cancelados</span></div><div><small>Ingresos hoy</small><strong>${money(s.stats.today.fares)}</strong><span>Comisión ${money(s.stats.today.commission)}</span></div><div><small>Últimos 7 días</small><strong>${money(s.stats.week.fares)}</strong><span>${s.stats.week.trips} viajes</span></div><div><small>Conductores en línea</small><strong>${online}</strong><span>de ${s.stats.drivers} · ${s.trips.length} viaje${s.trips.length === 1 ? "" : "s"} en curso</span></div></div>
   ${pending ? `<button class="banner" data-tab="flota">${icon("users")} ${pending} conductor${pending === 1 ? "" : "es"} por aprobar</button>` : ""}
+  ${s.stats.unpaid ? `<div class="banner alert">${icon("card")} ${s.stats.unpaid} viaje${s.stats.unpaid === 1 ? "" : "s"} con tarjeta sin pagar</div>` : ""}
   ${alerts ? `<button class="banner alert" data-tab="alertas">${icon("bell")} ${alerts} alerta${alerts === 1 ? "" : "s"} sin atender</button>` : ""}
   <div class="grid"><div>${mapSlot()}</div><div>
   <section class="card"><h2>Viajes en curso</h2>${s.trips.map((t) => adminTrip(c, t, true)).join("") || '<p class="muted">No hay viajes en curso.</p>'}</section>
@@ -470,13 +515,43 @@ function adminHome(c) {
   </section></div></div>`;
 }
 
+function fleetUser(u) {
+  const driver = u.role === "conductor";
+  return `<div class="list-item">${personCard(u, driver ? `${esc(u.vehicle)} · ${esc(u.plate)} · ${CATEGORY[u.category] || "Básico"}` : esc(u.email))}<p class="muted">${u.phone ? `<a href="tel:${esc(u.phone)}">${esc(phoneText(u.phone))}</a>` : "Sin teléfono"}${driver ? ` · ${esc(u.email)}` : ""}</p><div class="badges">${u.blocked ? '<span class="badge warn">Suspendido</span>' : !driver ? "" : u.approved ? `<span class="badge ok">Aprobado</span>${u.online && u.location ? '<span class="badge ok">En línea</span>' : ""}` : '<span class="badge warn">Por aprobar</span>'}</div><div class="actions">${!driver || u.blocked ? "" : `<button class="small ${u.approved ? "" : "primary"}" data-approve="${u.id}" data-value="${!u.approved}">${u.approved ? "Retirar aprobación" : "Aprobar"}</button>`}<button class="small" data-block="${u.id}" data-value="${!u.blocked}">${u.blocked ? "Reactivar cuenta" : "Suspender"}</button><button class="small" data-reset="${u.id}">Código de acceso</button></div></div>`;
+}
+
 function fleet(c) {
-  const s = c.state,
-    driver = (d) =>
-      `<div class="list-item">${personCard(d, `${esc(d.vehicle)} · ${esc(d.plate)}`)}<p class="muted">${d.phone ? `<a href="tel:${esc(d.phone)}">${esc(phoneText(d.phone))}</a> · ` : ""}${esc(d.email)}</p><div class="badges">${d.blocked ? '<span class="badge warn">Suspendido</span>' : d.approved ? `<span class="badge ok">Aprobado</span>${d.online && d.location ? '<span class="badge ok">En línea</span>' : ""}` : '<span class="badge warn">Por aprobar</span>'}</div><div class="actions">${d.blocked ? "" : `<button class="small ${d.approved ? "" : "primary"}" data-approve="${d.id}" data-value="${!d.approved}">${d.approved ? "Retirar aprobación" : "Aprobar"}</button>`}<button class="small" data-block="${d.id}" data-value="${!d.blocked}">${d.blocked ? "Reactivar cuenta" : "Suspender"}</button><button class="small" data-reset="${d.id}">Código de acceso</button></div></div>`;
+  const f = c.fleet,
+    s = c.state,
+    tab = (id, text) =>
+      `<button type="button" data-fleet="${id}" class="${f.view === id ? "active" : ""}">${text}</button>`;
+  let body;
+  if (f.view === "saldos")
+    body = !f.balances
+      ? '<p class="muted">Cargando…</p>'
+      : `<p class="muted">Saldo a favor: la plataforma debe al conductor sus viajes cobrados con tarjeta. Saldo en contra: el conductor debe comisión de viajes en efectivo. Al liquidar se registra el pago y el saldo queda en cero.</p>${
+          f.balances
+            .map(
+              (b) =>
+                `<div class="list-item"><div class="fare-row plain"><span><strong>${esc(b.name)}</strong> · ${esc(b.plate)}${b.phone ? ` · <a href="tel:${esc(b.phone)}">${esc(phoneText(b.phone))}</a>` : ""}</span><strong class="${b.balance > 0 ? "" : "danger-text"}">${b.balance > 0 ? "A pagarle " : "Debe "}${money(Math.abs(b.balance))}</strong></div><button class="small" data-settle="${b.id}" data-amount="${b.balance}" data-name="${esc(b.name)}">Registrar liquidación</button></div>`,
+            )
+            .join("") || '<p class="muted">No hay saldos pendientes.</p>'
+        }`;
+  else {
+    const d = f.data,
+      driver = f.view === "conductor";
+    body = `<form id="fleet-search" class="inline"><input name="q" value="${esc(f.q)}" placeholder="${driver ? "Nombre, placas, teléfono o correo" : "Nombre, teléfono o correo"}" aria-label="Buscar" maxlength="60" autocomplete="off"><button class="primary" aria-label="Buscar">${icon("search")}</button></form>
+    ${driver ? `<div class="chips">${[["", "Todos"], ["pending", `Por aprobar (${s.stats.pending})`], ["online", "En línea"], ["blocked", "Suspendidos"]].map(([id, text]) => `<button type="button" data-fleet-filter="${id}" class="small ${f.filter === id ? "primary" : ""}">${text}</button>`).join("")}</div>` : ""}
+    ${
+      !d
+        ? '<p class="muted">Cargando…</p>'
+        : `<p class="muted">${d.total} resultado${d.total === 1 ? "" : "s"}${d.total > 30 ? ` · mostrando ${d.offset + 1}–${d.offset + d.items.length}` : ""}</p>${d.items.map(fleetUser).join("") || '<p class="muted">Sin resultados.</p>'}
+           <div class="actions two">${d.offset > 0 ? `<button data-fleet-page="${d.offset - 30}">Anteriores</button>` : ""}${d.offset + 30 < d.total ? `<button data-fleet-page="${d.offset + 30}">Siguientes</button>` : ""}</div>`
+    }`;
+  }
   return `<h1 class="page-title">Flota y usuarios</h1>
-  <div class="grid"><section class="card"><h2>Conductores (${s.drivers.length})</h2>${s.drivers.map(driver).join("") || '<p class="muted">Aún no hay conductores registrados.</p>'}</section>
-  <section class="card"><h2>Pasajeros (${s.stats.passengers})</h2>${s.passengers.map((p) => `<div class="list-item"><strong>${esc(p.name)}</strong> <span class="rating">${ratingText(p)}</span><p class="muted">${p.phone ? `<a href="tel:${esc(p.phone)}">${esc(phoneText(p.phone))}</a> · ` : ""}${esc(p.email)}${p.blocked ? ' · <span class="badge warn">Suspendido</span>' : ""}</p><div class="actions"><button class="small" data-block="${p.id}" data-value="${!p.blocked}">${p.blocked ? "Reactivar cuenta" : "Suspender"}</button><button class="small" data-reset="${p.id}">Código de acceso</button></div></div>`).join("") || '<p class="muted">Aún no hay pasajeros registrados.</p>'}</section></div>`;
+  <div class="segmented" role="group" aria-label="Sección">${tab("conductor", `Conductores (${s.stats.drivers})`)}${tab("pasajero", `Pasajeros (${s.stats.passengers})`)}${tab("saldos", "Saldos")}</div>
+  <section class="card narrow-card">${body}</section>`;
 }
 
 const TARIFF_FIELDS = [
@@ -492,6 +567,7 @@ const TARIFF_FIELDS = [
   ["cancelGraceSeconds", "Cancelación gratis tras asignar (s)", "1"],
   ["noShowSeconds", "Espera antes de «no llegó» (s)", "1"],
   ["commissionPct", "Comisión de la plataforma (%)", "0.5"],
+  ["cardFeePct", "Costo de la pasarela en viajes con tarjeta (%)", "0.1"],
   ["searchRadiusKm", "Radio de búsqueda de conductores (km)", "0.5"],
   ["requestTimeoutSeconds", "Búsqueda máxima de conductor (s)", "1"],
   ["offerSeconds", "Vigencia de cada oferta (s)", "1"],

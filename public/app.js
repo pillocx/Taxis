@@ -39,6 +39,8 @@ const freshDraft = () => ({
   quote: null,
   quoteError: null,
   results: null,
+  payment: "cash",
+  accessible: false,
 });
 let state = null,
   tab = "inicio",
@@ -55,7 +57,9 @@ let state = null,
   draft = freshDraft(),
   pick = "pickup",
   draw = [],
-  quoteSeq = 0;
+  quoteSeq = 0,
+  history = null, // viajes terminados; se cargan al abrir «Actividad»
+  fleet = { view: "conductor", q: "", filter: "", data: null, balances: null };
 const ui = {
   auth: {
     mode: "login",
@@ -75,6 +79,8 @@ const context = () => ({
   draw,
   tab,
   pathRole,
+  history,
+  fleet,
   canNotify: "Notification" in window && Notification.permission === "default",
 });
 
@@ -195,6 +201,10 @@ function apply(next, force = false) {
     want = "/" + (role === "admin" ? "central" : role);
   if (location.pathname !== want) history.replaceState(null, "", want);
   announce(prev, next);
+  if (prev?.last?.id !== next.last?.id || prev?.trip?.id !== next.trip?.id) {
+    history = null;
+    if (tab === "actividad") loadHistory();
+  }
   const key = JSON.stringify({
     ...next,
     now: 0,
@@ -206,13 +216,14 @@ function apply(next, force = false) {
       seconds: 0,
       meters: 0,
     },
-    drivers: next.drivers?.map((d) => ({ ...d, location: !!d.location })),
+    online: next.online?.length,
     trips: next.trips?.map((t) => ({ ...t, driverLocation: null, seconds: 0 })),
   });
   const critical =
       !prev ||
       prev.trip?.id !== next.trip?.id ||
       prev.trip?.status !== next.trip?.status ||
+      prev.trip?.paid !== next.trip?.paid ||
       prev.user.approved !== next.user.approved,
     focused = document.activeElement,
     typing =
@@ -240,6 +251,37 @@ function apply(next, force = false) {
   };
   autoGps();
   wake();
+  nativeSync();
+}
+
+/** Avisa a la app Android para que mantenga GPS y avisos en segundo plano. */
+function nativeSync() {
+  try {
+    window.CercaNative?.sync(session ? session.token : "", isActive());
+  } catch {}
+}
+
+async function loadHistory() {
+  try {
+    history = (await api("history")).history;
+  } catch {
+    history = [];
+  }
+  if (tab === "actividad") render();
+}
+
+async function loadFleet() {
+  const f = fleet;
+  try {
+    if (f.view === "saldos") f.balances = (await api("admin/balances")).balances;
+    else
+      f.data = await api(
+        `admin/users?role=${f.view}&q=${encodeURIComponent(f.q)}&filter=${f.view === "conductor" ? f.filter : ""}&offset=${f.offset || 0}`,
+      );
+  } catch (e) {
+    toast(e.message);
+  }
+  if (tab === "flota") render();
 }
 
 function say(title, body = "", strong = false) {
@@ -256,8 +298,8 @@ function announce(prev, next) {
     role = next.user.role,
     same = a && b && a.id === b.id,
     gone = (list) =>
-      a && list.includes(a.status) && (!b || b.id !== a.id)
-        ? next.history.find((h) => h.id === a.id)
+      a && list.includes(a.status) && (!b || b.id !== a.id) && next.last?.id === a.id
+        ? next.last
         : null;
   if (role === "pasajero") {
     if (same && a.status !== b.status) {
@@ -281,6 +323,12 @@ function announce(prev, next) {
     if (!prev.user.approved && next.user.approved)
       say("Tu cuenta fue aprobada", "Ya puedes conectarte y recibir viajes");
   }
+  if (same && !a.paid && b.paid)
+    say(
+      role === "conductor" ? "Pago con tarjeta recibido" : "Pago recibido",
+      money(b.estimate),
+      role === "conductor",
+    );
   if (same && b.messages?.length > (a.messages?.length || 0)) {
     const last = b.messages[b.messages.length - 1];
     if (last.sender !== role) say("Nuevo mensaje", last.text);
@@ -454,12 +502,11 @@ function syncMap() {
     );
     key = "ajustes";
   } else if (role === "admin") {
-    for (const d of state.drivers)
-      if (d.location && d.online)
-        markers.push({
+    for (const d of state.online)
+      markers.push({
           id: "d" + d.id,
-          lat: d.location.lat,
-          lng: d.location.lng,
+          lat: d.lat,
+          lng: d.lng,
           kind: "driver",
           label: "",
           title: `${d.name} · ${d.plate}`,
@@ -669,6 +716,9 @@ async function wake() {
 
 function signOut() {
   session = null;
+  history = null;
+  fleet = { view: "conductor", q: "", filter: "", data: null, balances: null };
+  nativeSync();
   state = null;
   lastKey = "";
   localStorage.removeItem("cerca-session");
@@ -857,6 +907,40 @@ const actions = {
       toast("Tu cuenta fue eliminada");
     }
   },
+  async pay() {
+    const tripId = state.trip.id;
+    try {
+      const r = await api("pay", { tripId });
+      if (r.url) return (location.href = r.url);
+      if (
+        r.demo &&
+        (await ask({
+          title: "Pago de demostración",
+          body: "Esta instalación está en modo de demostración: se simulará un pago aprobado y no se cobrará nada.",
+          confirm: "Simular pago",
+        }))
+      )
+        apply((await api("pay/demo", { tripId })).state, true);
+    } catch (e) {
+      toast(e.message);
+    }
+  },
+  async "pay-check"(quiet) {
+    try {
+      const r = await api("pay/check", { tripId: state.trip.id });
+      apply(r.state, true);
+      if (quiet !== true && !r.state.trip?.paid && r.state.trip?.payment === "card")
+        toast("Aún no vemos tu pago. Si ya pagaste, espera unos segundos.");
+    } catch (e) {
+      if (quiet !== true) toast(e.message);
+    }
+  },
+  async "close-trip"() {
+    const tripId = state.trip.id;
+    await command("rate-passenger", { stars: ui.stars, tripId });
+    if (await command("close", { tripId })) toast("Viaje cerrado");
+    ui.stars = 5;
+  },
   "draw-clear"() {
     draw = [];
     render();
@@ -871,6 +955,38 @@ document.addEventListener("click", async (e) => {
     tab = d.tab;
     render();
     window.scrollTo(0, 0);
+    if (tab === "actividad" && !history) loadHistory();
+    if (tab === "flota") loadFleet();
+  } else if (d.payment) {
+    draft.payment = d.payment;
+    render();
+  } else if (d.fleet) {
+    fleet = { ...fleet, view: d.fleet, q: "", filter: "", offset: 0, data: null };
+    render();
+    loadFleet();
+  } else if (d.fleetFilter !== undefined) {
+    fleet = { ...fleet, filter: d.fleetFilter, offset: 0, data: null };
+    render();
+    loadFleet();
+  } else if (d.fleetPage) {
+    fleet.offset = Number(d.fleetPage);
+    loadFleet();
+    window.scrollTo(0, 0);
+  } else if (d.settle) {
+    const amount = Number(d.amount);
+    if (
+      await ask({
+        title: "Registrar liquidación",
+        body:
+          amount > 0
+            ? `Confirma que ya pagaste ${money(amount)} a ${d.name}. Su saldo quedará en cero.`
+            : `Confirma que ${d.name} ya pagó ${money(-amount)} de comisión. Su saldo quedará en cero.`,
+        confirm: "Registrar",
+      })
+    ) {
+      if (await command("settle", { id: d.settle, amount })) toast("Liquidación registrada");
+      loadFleet();
+    }
   } else if (d.pick) {
     pick = d.pick;
     render();
@@ -890,9 +1006,10 @@ document.addEventListener("click", async (e) => {
   } else if (d.action) {
     if (d.action === "accept") startGps(true);
     await command(d.action);
-  } else if (d.approve)
+  } else if (d.approve) {
     await command("approve", { id: d.approve, approved: d.value === "true" });
-  else if (d.block) {
+    loadFleet();
+  } else if (d.block) {
     const blocked = d.value === "true";
     if (
       !blocked ||
@@ -903,7 +1020,10 @@ document.addEventListener("click", async (e) => {
         danger: true,
       }))
     )
+    {
       await command("block", { id: d.block, blocked });
+      loadFleet();
+    }
   } else if (d.reset) {
     const r = await command("reset-code", { id: d.reset });
     if (r?.code)
@@ -952,6 +1072,8 @@ document.addEventListener("submit", async (e) => {
       destinationName: draft.destinationName,
       count: Number(draft.count),
       reference: draft.reference,
+      payment: config.card ? draft.payment : "cash",
+      accessible: !!draft.accessible,
     });
     if (r) {
       draft = freshDraft();
@@ -959,6 +1081,9 @@ document.addEventListener("submit", async (e) => {
       if ("Notification" in window && Notification.permission === "default")
         Notification.requestPermission().catch(() => {});
     }
+  } else if (f.id === "fleet-search") {
+    fleet = { ...fleet, q: d.q, offset: 0 };
+    loadFleet();
   } else if (f.id === "pin") {
     if (await command("start", d)) f.reset();
   } else if (f.id === "message") {
@@ -1038,7 +1163,8 @@ document.addEventListener("submit", async (e) => {
 
 document.addEventListener("input", (e) => {
   const el = e.target;
-  if (el.dataset.draft) draft[el.dataset.draft] = el.value;
+  if (el.dataset.draft)
+    draft[el.dataset.draft] = el.type === "checkbox" ? el.checked : el.value;
   else if (el.form?.id === "auth")
     ui.auth.values[el.name] = el.type === "checkbox" ? el.checked : el.value;
   else if (el.form?.id === "cash") {
@@ -1058,6 +1184,10 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && session) {
     refresh();
     wake();
+    // Al volver de la página de pago se consulta si ya quedó registrado.
+    const t = state?.trip;
+    if (state?.user.role === "pasajero" && t?.payment === "card" && !t.paid && t.status === "completed")
+      actions["pay-check"](true);
   }
 });
 window.addEventListener("online", () => session && refresh());
@@ -1075,6 +1205,7 @@ if ("serviceWorker" in navigator)
 try {
   config = await fetch("/config").then((r) => r.json());
   $("#city").textContent = config.city;
+  $("#emblem").hidden = !config.emblem;
 } catch {}
 render();
 await refresh();

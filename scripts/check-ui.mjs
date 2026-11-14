@@ -148,7 +148,7 @@ try {
   await shot(driver, "13-conductor-cobro");
   await driver.click("#cash button");
   await driver.waitForSelector("[data-ui=online]");
-  assert.match(await driver.textContent(".stats"), /\$45/);
+  assert.match(await driver.textContent(".stats"), /\$40\.50/); // neto tras 10 % de comisión
 
   await passenger.waitForSelector("#rating");
   await passenger.click("[data-stars='4']");
@@ -177,6 +177,51 @@ try {
   await driver.waitForSelector("#toast.show:has-text('cancelado')");
   await driver.waitForSelector("[data-ui=online]");
 
+  // Pago con tarjeta (pasarela simulada): el conductor espera a ver «Pagado».
+  await passenger.click("[data-ui=gps-pickup]");
+  await passenger.fill("[data-search=destination] input", "reloj");
+  await passenger.press("[data-search=destination] input", "Enter");
+  await passenger.click("[data-result]");
+  await passenger.click("[data-payment=card]");
+  await passenger.waitForSelector("#quote .price");
+  await shot(passenger, "20-pasajero-tarjeta");
+  await passenger.click("#request-button");
+  await driver.waitForSelector("[data-action=accept]:not([disabled])");
+  assert.match(await driver.textContent(".offer"), /tarjeta/);
+  await driver.click("[data-action=accept]");
+  await driver.click("[data-action=arrive]");
+  await driver.fill("#pin input", (await passenger.textContent(".pin-box .pin")).trim());
+  await driver.click("#pin button");
+  await driver.click("[data-ui=finish]");
+  await driver.click("[data-dialog=ok]");
+  await driver.waitForSelector("text=Esperando el pago con tarjeta");
+  await shot(driver, "21-conductor-espera-pago");
+  await passenger.waitForSelector("[data-ui=pay]");
+  await shot(passenger, "22-pasajero-pagar");
+  await passenger.click("[data-ui=pay]");
+  await passenger.click("[data-dialog=ok]");
+  await passenger.waitForSelector("text=Pagado con tarjeta");
+  await driver.waitForSelector("text=Pago con tarjeta recibido");
+  await driver.click("[data-ui=close-trip]");
+  await driver.waitForSelector("[data-ui=online]");
+  await driver.click("[data-tab=actividad]");
+  await driver.waitForSelector(".balance.plus");
+  await shot(driver, "23-conductor-ganancias");
+  await driver.click("[data-tab=inicio]");
+  await passenger.click("[data-action=skip-rating]");
+  await passenger.waitForSelector("[data-search=pickup]");
+  await admin.click("[data-tab=flota]");
+  await admin.click("[data-fleet=saldos]");
+  await admin.waitForSelector("[data-settle]");
+  await shot(admin, "24-central-saldos");
+  await admin.click("[data-settle]");
+  await admin.click("[data-dialog=ok]");
+  await admin.waitForSelector("text=No hay saldos pendientes");
+  await admin.click("[data-fleet=conductor]");
+  await admin.fill("#fleet-search input", "a-123");
+  await admin.press("#fleet-search input", "Enter");
+  await admin.waitForSelector("text=1 resultado");
+
   // Central: tarifas, alertas y cuenta.
   await admin.click("[data-tab=ajustes]");
   await admin.fill("#tariff [name=base]", "50");
@@ -203,7 +248,7 @@ try {
     await noOverflow(page, name);
   assert.deepEqual(errors, []);
   console.log(
-    "OK: registro, aprobación, GPS, búsqueda, cotización, oferta, PIN, chat, cobro, calificación, cancelación, tarifas y SOS. Sin errores de JavaScript.",
+    "OK: registro, aprobación, GPS, búsqueda, cotización, oferta, PIN, chat, cobro en efectivo y con tarjeta, saldos, calificación, cancelación, tarifas y SOS. Sin errores de JavaScript.",
   );
 } finally {
   await browser.close();

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { join, relative, sep } from "node:path";
 import { service, fail, point } from "./backend/service.mjs";
 import { places } from "./backend/places.mjs";
+import { payments } from "./backend/payments.mjs";
 
 export const VERSION = "1.0.0";
 const PUBLIC = fileURLToPath(new URL("./public/", import.meta.url));
@@ -24,6 +25,7 @@ const PAGES = {
   "/central": "index.html",
   "/terminos": "terminos.html",
   "/privacidad": "privacidad.html",
+  "/pago": "pago.html",
 };
 // Peticiones por minuto. Los accesos se limitan por IP; el resto, por sesión,
 // porque muchos teléfonos comparten IP en la red celular. El tope por IP es alto
@@ -35,6 +37,7 @@ function walk(dir) {
     e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)],
   );
 }
+const LITE = { lite: true };
 const escapeHtml = (x) =>
   String(x).replace(
     /[&<>"']/g,
@@ -84,10 +87,23 @@ export function createApp({
       userAgent: `CercaTaxis/${VERSION}${settings.supportEmail ? ` (${settings.supportEmail})` : ""}`,
       fetchImpl,
     }),
+    pay = payments({
+      accessToken: env.MERCADOPAGO_ACCESS_TOKEN || "",
+      apiUrl: (env.MERCADOPAGO_API_URL || "https://api.mercadopago.com").replace(
+        /\/+$/,
+        "",
+      ),
+      publicOrigin: env.PUBLIC_ORIGIN || "",
+      // El modo demostración simula pagos aprobados: nunca en producción.
+      demo: env.PAYMENTS_DEMO === "1" && env.NODE_ENV !== "production",
+      fetchImpl,
+    }),
     buckets = new Map(),
     development = env.NODE_ENV === "development",
     secure = String(env.PUBLIC_ORIGIN || "").startsWith("https://");
   settings.search = geo.enabled.search;
+  settings.card = pay.mode; // "live", "demo" o "" (solo efectivo)
+  settings.emblem = env.STATE_EMBLEM !== "0";
 
   // Archivos estáticos: lista cerrada leída al arrancar (sin rutas del cliente).
   const files = new Map();
@@ -199,19 +215,76 @@ export function createApp({
       return send(200, store.login(d));
     if (path === "/api/reset" && method === "POST")
       return send(200, store.reset(d));
+    if (path === "/api/payments/webhook" && method === "POST") {
+      // Aviso de la pasarela. No se confía en su contenido: se consulta el
+      // pago y solo se registra si la pasarela lo confirma como aprobado.
+      const type =
+          url.searchParams.get("type") ||
+          url.searchParams.get("topic") ||
+          d.type ||
+          d.topic,
+        id =
+          url.searchParams.get("data.id") ||
+          url.searchParams.get("id") ||
+          d.data?.id ||
+          d.id;
+      if (pay.mode === "live" && type === "payment") {
+        const p = await pay.payment(id);
+        if (p?.approved)
+          store.confirmPayment(p.tripId, { ...p, provider: "mercadopago" });
+      }
+      return send(200, { ok: true });
+    }
 
     const token = req.headers.authorization?.replace(/^Bearer /, ""),
       user = store.authenticate(token);
     limit(user.id, kind);
     if (path === "/api/state" && method === "GET")
-      return send(200, store.snapshot(user.id));
+      return send(200, store.snapshot(user.id, LITE));
+    if (path === "/api/history" && method === "GET")
+      return send(200, { history: store.history(user.id) });
+    if (path === "/api/pay" && method === "POST") {
+      const info = store.payable(user.id, d.tripId);
+      if (!pay.mode) throw fail(400, "El pago con tarjeta no está disponible");
+      if (pay.mode === "demo") return send(200, { demo: true });
+      let checkout = info.checkout;
+      if (!checkout || Date.now() - checkout.created > 12 * 3600000) {
+        try {
+          checkout = await pay.createCheckout(info);
+        } catch (e) {
+          log({ level: "error", path, error: String(e) });
+          throw fail(502, "No pudimos abrir el pago. Intenta de nuevo.");
+        }
+        store.saveCheckout(info.tripId, checkout);
+      }
+      return send(200, { url: checkout.url });
+    }
+    if (path === "/api/pay/check" && method === "POST") {
+      // El pasajero volvió de pagar: se pregunta a la pasarela.
+      const info = store.payable(user.id, d.tripId);
+      if (pay.mode === "live") {
+        const p = await pay.findApproved(info.tripId).catch(() => null);
+        if (p) store.confirmPayment(p.tripId, { ...p, provider: "mercadopago" });
+      }
+      return send(200, { state: store.snapshot(user.id, LITE) });
+    }
+    if (path === "/api/pay/demo" && method === "POST") {
+      if (pay.mode !== "demo") throw fail(404, "No encontrado");
+      const info = store.payable(user.id, d.tripId);
+      store.confirmPayment(info.tripId, {
+        id: "demo-" + Date.now(),
+        amount: info.amount,
+        provider: "demo",
+      });
+      return send(200, { state: store.snapshot(user.id, LITE) });
+    }
     if (path === "/api/logout" && method === "POST") {
       store.logout(token);
       return send(200, { ok: true });
     }
     if (path === "/api/command" && method === "POST") {
       const data = d.data && typeof d.data === "object" ? d.data : {},
-        ctx = { token };
+        ctx = { token, card: !!pay.mode };
       if (["quote", "request"].includes(d.action) && geo.enabled.route)
         ctx.route = await geo.route(
           point(data.pickup),
@@ -228,7 +301,7 @@ export function createApp({
       if (result.deleted) return send(200, result);
       // La posición se envía a menudo; el estado llega por /api/state.
       if (d.action === "location") return send(200, result);
-      return send(200, { ...result, state: store.snapshot(user.id) });
+      return send(200, { ...result, state: store.snapshot(user.id, LITE) });
     }
     if (path === "/api/places" && method === "GET")
       return send(200, {
@@ -243,6 +316,22 @@ export function createApp({
           }),
         ),
       });
+    if (path === "/api/admin/users" && method === "GET") {
+      if (user.role !== "admin") throw fail(403, "Solo central");
+      return send(
+        200,
+        store.users({
+          role: url.searchParams.get("role"),
+          query: url.searchParams.get("q") || "",
+          filter: url.searchParams.get("filter") || "",
+          offset: url.searchParams.get("offset") || 0,
+        }),
+      );
+    }
+    if (path === "/api/admin/balances" && method === "GET") {
+      if (user.role !== "admin") throw fail(403, "Solo central");
+      return send(200, { balances: store.balances() });
+    }
     if (path === "/api/admin/trips.csv" && method === "GET") {
       if (user.role !== "admin") throw fail(403, "Solo central");
       const from = Number(url.searchParams.get("from")) || 0,

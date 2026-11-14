@@ -1,4 +1,7 @@
 // Tarifa configurable por la central. Importes en pesos mexicanos.
+// Los valores iniciales siguen el tabulador de la Zona Metropolitana de
+// Pachuca: banderazo de $45 hasta 4 km, $4 por km adicional y 20 % más de
+// 00:01 a 04:59. La central debe confirmar que siguen vigentes.
 import { fail } from "./geo.mjs";
 
 export const defaultTariff = {
@@ -7,14 +10,15 @@ export const defaultTariff = {
   perKm: 4, // por kilómetro adicional
   perMinute: 0, // por minuto estimado de viaje
   minimum: 45, // tarifa mínima
-  nightStart: 22, // hora local de inicio del recargo nocturno
-  nightEnd: 6, // hora local de fin
-  nightPct: 0, // recargo nocturno en %
+  nightStart: 0, // hora local de inicio del recargo nocturno
+  nightEnd: 5, // hora local de fin (tabulador: 00:01 a 04:59)
+  nightPct: 20, // recargo nocturno en %
   cancelFee: 45, // cargo por cancelación tardía o pasajero ausente
   cancelGraceSeconds: 120, // cancelación gratis tras la asignación
   noShowSeconds: 300, // espera antes de reportar pasajero ausente
   roadFactor: 1.3, // distancia recta → calles, sin servicio de rutas
   commissionPct: 0, // comisión de la plataforma sobre cada viaje
+  cardFeePct: 4.2, // costo de la pasarela en viajes con tarjeta
   searchRadiusKm: 6, // radio para ofrecer viajes a conductores
   requestTimeoutSeconds: 300, // búsqueda máxima de conductor
   offerSeconds: 45, // vigencia de cada oferta
@@ -34,6 +38,7 @@ const ranges = {
   noShowSeconds: [60, 1800],
   roadFactor: [1, 2.5],
   commissionPct: [0, 50],
+  cardFeePct: [0, 15],
   searchRadiusKm: [0.5, 50],
   requestTimeoutSeconds: [60, 1800],
   offerSeconds: [15, 120],
@@ -95,7 +100,8 @@ export function quote(tariff, meters, seconds, at, timeZone) {
     night = tariff.nightPct > 0 && isNight(tariff, localHour(at, timeZone));
   let amount =
     tariff.base +
-    Math.max(0, km - tariff.includedKm) * tariff.perKm +
+    // Kilómetros adicionales enteros, como en el tabulador ($45, $49, $53…).
+    Math.round(Math.max(0, km - tariff.includedKm)) * tariff.perKm +
     minutes * tariff.perMinute;
   if (night) amount *= 1 + tariff.nightPct / 100;
   amount = Math.max(tariff.minimum, Math.round(amount));

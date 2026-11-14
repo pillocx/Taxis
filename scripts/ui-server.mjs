@@ -31,6 +31,7 @@ const app = createApp({
     GEOCODER_URL: `http://127.0.0.1:${geocoder.address().port}`,
     MAP_TILE_URL: process.env.MAP_TILE_URL ?? "",
     SUPPORT_PHONE: "7710000000",
+    PAYMENTS_DEMO: "1", // pagos con tarjeta simulados
   },
 });
 app.store.register(
@@ -42,6 +43,16 @@ app.store.register(
   },
   true,
 );
+// Sin recargo nocturno, para que el precio no dependa de la hora de la prueba.
+const central = app.store.login({
+  email: "central@example.test",
+  password: "fixture-password-123",
+}).user;
+app.store.command(central.id, "tariff", {
+  ...app.store.snapshot(central.id).tariff,
+  nightPct: 0,
+  commissionPct: 10,
+});
 console.log((await app.listen()).port);
 process.on("SIGTERM", async () => {
   geocoder.close();

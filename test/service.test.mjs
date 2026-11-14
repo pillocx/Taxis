@@ -253,14 +253,15 @@ test("tarifa configurable, recargo nocturno y comisión", () => {
   const { s, admin, account, driver } = world();
   try {
     const day = Date.UTC(2026, 0, 15, 18),
-      night = Date.UTC(2026, 0, 16, 5), // 23:00 en México
+      night = Date.UTC(2026, 0, 15, 8), // 02:00 en México
       zone = "America/Mexico_City";
     assert.equal(quote(defaultTariff, 3000, 600, day, zone).amount, 45);
     assert.equal(quote(defaultTariff, 10000, 1200, day, zone).amount, 69);
-    const withNight = { ...defaultTariff, nightPct: 20 };
+    const withNight = defaultTariff; // 20 % de 00:00 a 05:00
     assert.equal(quote(withNight, 10000, 1200, day, zone).night, false);
     assert.equal(quote(withNight, 10000, 1200, night, zone).amount, 83);
-    assert.equal(isNight(defaultTariff, 23), true);
+    assert.equal(isNight(defaultTariff, 2), true);
+    assert.equal(isNight(defaultTariff, 5), false);
     assert.equal(isNight(defaultTariff, 12), false);
 
     const p = account("pasajero", "p@example.test"),
@@ -775,5 +776,270 @@ test("HTTP: límite de intentos de acceso por IP", async () => {
     assert.equal(last.status, 429);
   } finally {
     await app.close();
+  }
+});
+
+/** Lleva un viaje hasta «finalizado» y devuelve su identificador. */
+function ride(s, p, d, extra = {}, ctx = {}) {
+  s.command(d.id, "location", { ...payload.pickup, accuracy: 5 });
+  const { tripId } = s.command(
+    p.id,
+    "request",
+    { ...payload, ...extra },
+    undefined,
+    ctx,
+  );
+  s.snapshot(d.id);
+  s.command(d.id, "accept", { tripId });
+  s.command(d.id, "arrive", { tripId });
+  s.command(d.id, "start", { tripId, pin: s.snapshot(p.id).trip.pin });
+  s.command(d.id, "finish", { tripId });
+  return tripId;
+}
+
+test("pago con tarjeta, cambio a efectivo, saldos y liquidación", () => {
+  const { s, admin, account, driver } = world();
+  try {
+    const p = account("pasajero", "p@example.test"),
+      d = driver("d@example.test"),
+      card = { card: true };
+    s.command(admin.id, "tariff", {
+      ...defaultTariff,
+      commissionPct: 10,
+      cardFeePct: 4,
+    });
+    assert.throws(
+      () => s.command(p.id, "request", { ...payload, payment: "card" }),
+      status(400),
+      "sin pasarela configurada no se ofrece tarjeta",
+    );
+    const tripId = ride(s, p, d, { payment: "card" }, card);
+    const pending = s.snapshot(p.id).trip;
+    assert.deepEqual(
+      [pending.status, pending.payment, pending.paid],
+      ["completed", "card", false],
+    );
+    // Con un pago pendiente no se puede pedir otro viaje.
+    s.command(p.id, "skip-rating", { tripId });
+    assert.equal(s.snapshot(p.id).trip.id, tripId);
+    assert.throws(() => s.command(p.id, "request", payload), status(409));
+    assert.throws(() => s.command(d.id, "close", { tripId }), status(400));
+    assert.equal(s.payable(p.id, tripId).amount, 45);
+    assert.throws(() => s.payable(d.id, tripId), status(404));
+
+    // Solo cuenta un pago aprobado por el importe completo; es idempotente.
+    const paid = { id: "777", provider: "mercadopago" };
+    assert.equal(s.confirmPayment(tripId, { ...paid, amount: 40 }), false);
+    assert.equal(s.confirmPayment("no-existe", { ...paid, amount: 45 }), false);
+    assert.equal(s.confirmPayment(tripId, { ...paid, amount: 45 }), true);
+    assert.equal(s.confirmPayment(tripId, { ...paid, amount: 45 }), true);
+    assert.throws(() => s.payable(p.id, tripId), status(409));
+    assert.throws(
+      () => s.command(d.id, "cash", { tripId, amount: 45 }),
+      status(400),
+      "un viaje pagado con tarjeta no se cobra en efectivo",
+    );
+    assert.equal(s.snapshot(d.id).trip.paid, true);
+    s.command(d.id, "close", { tripId });
+    assert.equal(s.snapshot(d.id).trip, null);
+    assert.equal(s.snapshot(p.id).trip, null);
+
+    // La plataforma cobró $45 y debe al conductor el neto (10 % + 4 %).
+    assert.equal(s.snapshot(d.id).earnings.balance, 38.7);
+    assert.equal(s.balances()[0].balance, 38.7);
+    assert.throws(
+      () => s.command(d.id, "settle", { id: d.id, amount: 38.7 }),
+      status(403),
+    );
+    s.command(admin.id, "settle", { id: d.id, amount: 38.7, note: "SPEI" });
+    assert.equal(s.snapshot(d.id).earnings.balance, 0);
+    assert.deepEqual(s.balances(), []);
+
+    // Si el pasajero termina pagando en efectivo, el conductor debe comisión.
+    const second = ride(s, p, d, { payment: "card" }, card);
+    s.command(d.id, "cash", { tripId: second, amount: 50 });
+    assert.equal(s.snapshot(d.id).earnings.balance, -4.5);
+    s.command(p.id, "skip-rating", { tripId: second });
+    assert.equal(s.snapshot(p.id).trip, null);
+    assert.equal(s.snapshot(admin.id).stats.unpaid, 0);
+    assert.match(s.exportTrips(), /card,si/);
+  } finally {
+    s.close();
+  }
+});
+
+test("unidad accesible, búsqueda de cuentas y estado ligero", () => {
+  const { s, admin, account, driver } = world();
+  try {
+    const p = account("pasajero", "p@example.test"),
+      basic = driver("basico@example.test"),
+      d = account("conductor", "pref@example.test", {
+        category: "preferente",
+        plate: "PRF-900",
+        name: "Rosa Accesible",
+      });
+    const waiting = account("conductor", "espera@example.test");
+    s.command(admin.id, "approve", { id: d.id, approved: true });
+    s.command(d.id, "online");
+    s.command(d.id, "location", { ...payload.pickup, accuracy: 5 });
+    const { tripId } = s.command(p.id, "request", {
+      ...payload,
+      accessible: true,
+    });
+    assert.equal(s.snapshot(basic.id).trip, null);
+    assert.equal(s.snapshot(d.id).trip.id, tripId);
+    assert.equal(s.snapshot(d.id).trip.accessible, true);
+    assert.equal(s.snapshot(d.id).user.category, "preferente");
+
+    assert.equal(s.users({ role: "conductor" }).total, 3);
+    assert.equal(s.users({ query: "prf-9" }).items[0].name, "Rosa Accesible");
+    assert.equal(s.users({ filter: "pending" }).items[0].id, waiting.id);
+    assert.equal(s.users({ role: "pasajero", query: "%" }).total, 1);
+
+    const lite = s.snapshot(admin.id, { lite: true });
+    assert.equal(lite.drivers, undefined);
+    assert.equal(lite.online.length, 2);
+    assert.deepEqual([lite.stats.drivers, lite.stats.pending], [3, 1]);
+    s.command(p.id, "cancel", { tripId });
+    const mine = s.snapshot(p.id, { lite: true });
+    assert.equal(mine.history, undefined);
+    assert.equal(mine.last.id, tripId);
+    assert.equal(s.history(p.id)[0].id, tripId);
+  } finally {
+    s.close();
+  }
+});
+
+test("HTTP: cobro con tarjeta contra una pasarela simulada", async () => {
+  let tripId,
+    created = 0;
+  const gateway = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.headers.authorization !== "Bearer TEST-token") {
+      res.statusCode = 401;
+      return res.end("{}");
+    }
+    if (req.url === "/checkout/preferences") {
+      created++;
+      return res.end(
+        JSON.stringify({ id: "pref-1", init_point: "https://pago.example/1" }),
+      );
+    }
+    const payment = (status, amount) => ({
+      id: 777,
+      status,
+      currency_id: "MXN",
+      external_reference: tripId,
+      transaction_amount: amount,
+    });
+    if (req.url === "/v1/payments/111")
+      return res.end(JSON.stringify(payment("rejected", 45)));
+    if (req.url === "/v1/payments/777")
+      return res.end(JSON.stringify(payment("approved", 45)));
+    if (req.url.startsWith("/v1/payments/search"))
+      return res.end(JSON.stringify({ results: [] }));
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  await new Promise((r) => gateway.listen(0, "127.0.0.1", r));
+  const app = createApp({
+      env: {
+        GEOCODER_URL: "",
+        MERCADOPAGO_ACCESS_TOKEN: "TEST-token",
+        MERCADOPAGO_API_URL: `http://127.0.0.1:${gateway.address().port}`,
+      },
+    }),
+    a = await app.listen(),
+    base = `http://127.0.0.1:${a.port}`,
+    s = app.store;
+  try {
+    assert.equal((await (await fetch(base + "/config")).json()).card, "live");
+    const user = (role, email) =>
+      s.register({
+        role,
+        email,
+        name: "Persona prueba",
+        phone: "7711234567",
+        password,
+        accept: true,
+        plate: "HID-123",
+        vehicle: "Sedán blanco",
+      });
+    const admin = s.register(
+        { role: "admin", email: "a@example.test", name: "Central", password },
+        true,
+      ),
+      p = user("pasajero", "p@example.test"),
+      d = user("conductor", "d@example.test");
+    s.command(admin.id, "approve", { id: d.id, approved: true });
+    s.command(d.id, "online");
+    tripId = ride(s, p, d, { payment: "card" }, { card: true });
+    const token = s.login({ email: "p@example.test", password }).token,
+      post = (path, data, auth = true) =>
+        fetch(base + path, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(auth ? { Authorization: "Bearer " + token } : {}),
+          },
+          body: JSON.stringify(data),
+        });
+    assert.equal((await post("/api/pay", { tripId }, false)).status, 401);
+    const first = await (await post("/api/pay", { tripId })).json();
+    assert.equal(first.url, "https://pago.example/1");
+    await post("/api/pay", { tripId });
+    assert.equal(created, 1, "la página de pago se reutiliza");
+    assert.equal((await post("/api/pay/demo", { tripId })).status, 404);
+
+    // Avisos falsos o de pagos rechazados no marcan el viaje como pagado.
+    await post("/api/payments/webhook", { type: "payment", data: { id: "abc" } }, false);
+    await post("/api/payments/webhook?type=payment&data.id=111", {}, false);
+    let check = await (await post("/api/pay/check", { tripId })).json();
+    assert.equal(check.state.trip.paid, false);
+    const hook = await post(
+      "/api/payments/webhook",
+      { type: "payment", data: { id: "777" } },
+      false,
+    );
+    assert.equal(hook.status, 200);
+    const state = await (
+      await fetch(base + "/api/state", {
+        headers: { Authorization: "Bearer " + token },
+      })
+    ).json();
+    assert.equal(state.trip.paid, true);
+    assert.equal(state.history, undefined);
+    assert.equal((await post("/api/pay", { tripId })).status, 409);
+    const history = await (
+      await fetch(base + "/api/history", {
+        headers: { Authorization: "Bearer " + token },
+      })
+    ).json();
+    assert.equal(history.history[0].id, tripId);
+    assert.equal(
+      (
+        await fetch(base + "/api/admin/users", {
+          headers: { Authorization: "Bearer " + token },
+        })
+      ).status,
+      403,
+    );
+
+    // El modo demostración no se activa en producción.
+    const prod = createApp({
+      env: { GEOCODER_URL: "", PAYMENTS_DEMO: "1", NODE_ENV: "production" },
+    });
+    const pa = await prod.listen();
+    try {
+      const config = await (
+        await fetch(`http://127.0.0.1:${pa.port}/config`)
+      ).json();
+      assert.equal(config.card, "");
+    } finally {
+      await prod.close();
+    }
+  } finally {
+    await app.close();
+    await new Promise((r) => gateway.close(r));
   }
 });
